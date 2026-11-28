@@ -3,6 +3,30 @@
 Newest first. One entry per phase; approach changes and gate revisions go in
 [impl-plan.md](impl-plan.md) instead.
 
+## 2026-11-28 - A Windows peer's Alt Gr on a Linux host
+
+### Fixed
+- **A Windows peer's Alt Gr types the third level on a Linux host** ([05 §7](05-host.md)). Such a
+  peer sends it as a left Control and then the right Alt, which is how its platform represents
+  the shift, and both went down: below a display server the right Alt is the shift by itself,
+  so every glyph on the third level -- `@`, `{`, `[` and the euro sign on a German layout --
+  arrived as a control chord and typed nothing. A left Control the peer's mask reports is no
+  longer pressed under a held right Alt, and one held is let go as the right Alt goes down. A
+  left Control and the right Alt held together on purpose now reach a Linux host as the right
+  Alt alone. Windows hosts are unchanged: the system makes Alt Gr of the pair.
+
+### Checked
+- **A stock client on Windows 11 with a German keyboard layout, against KDE Plasma 6.8.3 on
+  Wayland with the session's layout German** (CachyOS, a Ryzen 7 5800U laptop): before the change
+  Alt Gr with Q, E, 7, 8, 9 and 0 typed nothing through the stream, while the same keys typed
+  `@`, the euro sign, `{`, `[`, `]` and `}` on either machine's own keyboard; after it they typed
+  through the stream as well. With the client's layout English its platform sends the right Alt
+  alone, and the host's layout types them with or without the change.
+
+### Not run
+- An X11 session (the same kernel input path, below the display server), and a peer on another
+  platform holding a left Control and the right Alt together.
+
 ## 2026-11-28 - Sixteen-bit scanout checked, and its conversion probe reads it whole
 
 ### Fixed

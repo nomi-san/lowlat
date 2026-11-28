@@ -1076,6 +1076,19 @@ pixel asked, relative moves and buttons -- so such a game is played with `virtua
   down as Command arrives comes up then, and one pressed under it goes down and up at once -- a
   keystroke per press or repeat the peer sends, which is all a shortcut is. The modifiers are
   held as ever, and a release that does come finds nothing held and is dropped.
+- **A Windows peer's Alt Gr is the right Alt alone where the platform does not make Alt Gr of a
+  Control and an Alt** (*2026-11-28*). Such a peer sends the third-level shift as its platform
+  represents it, a left Control and then the right Alt, both messages carrying the mask's
+  left-Control bit, and a held Alt Gr repeats as the same pair. Below a display server the right
+  Alt is the shift by itself, and a left Control held with it turns every glyph on the third
+  level -- `@`, `{` and the euro sign on a German layout -- into a control chord that types
+  nothing. So there a left Control whose message carries that bit is not pressed while the right
+  Alt is held, and one already held is let go as the right Alt goes down, in its batch; the
+  Control's release then finds nothing held and is dropped. A macOS peer's Command sent as left
+  Control's code carries the Command bit, not that one, and is left alone, as is the right
+  Control. On Windows the system makes Alt Gr of the pair on any layout that has one, and both
+  keys go as they come. **A left Control and the right Alt held together on purpose reach a
+  Linux host as the right Alt alone**: the messages are the same either way.
 - **Absolute coordinates arrive in stream space** and are mapped to the output's geometry at
   injection, accounting for rotation. Relative deltas pass through.
 - **The mapping is a normalisation at both ends, and that is why a stream smaller than the
