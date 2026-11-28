@@ -87,6 +87,10 @@ const MOD_ALT: u32 = 0x0100 | 0x0200;
 const MOD_CTRL: u32 = 0x0040 | 0x0080;
 const MOD_SHIFT: u32 = 0x0001 | 0x0002;
 
+/// The left Control bit alone, which both messages of a Windows peer's Alt Gr
+/// carry ([`Injector::keyboard`]).
+const MOD_LEFT_CTRL: u32 = 0x0040;
+
 /// The peer's codes a guest held to one application never presses
 /// (docs/05-host.md section 7.4): the Windows keys, Print Screen -- which
 /// raises the system's own screen capture -- and the keys that act on the
@@ -103,6 +107,11 @@ const USAGE_ESCAPE: u16 = 41;
 const USAGE_ALTS: [u16; 2] = [226, 230];
 const USAGE_CTRLS: [u16; 2] = [224, 228];
 const USAGE_SHIFTS: [u16; 2] = [225, 229];
+
+/// The peer's codes for left Control and the right Alt, the two keys a
+/// Windows peer sends Alt Gr as.
+const USAGE_LEFT_CTRL: u16 = 224;
+const USAGE_RIGHT_ALT: u16 = 230;
 
 /// The peer's codes for the eight modifiers, Control to right Command.
 const MODIFIERS: core::ops::RangeInclusive<u16> = 224..=231;
@@ -232,6 +241,16 @@ pub trait Sink {
     /// is read, a lock is corrected towards the peer's from the first message.
     fn host_locks(&self) -> Option<Locks> {
         None
+    }
+
+    /// Whether the platform makes Alt Gr, its third-level shift, of a left
+    /// Control held with the right Alt: the pair a Windows peer sends for it.
+    ///
+    /// **Not below a display server**, the default: there the right Alt is
+    /// the shift by itself, and a left Control held with it makes every glyph
+    /// on the third level a control chord that types nothing.
+    fn makes_alt_gr_of_control_and_alt(&self) -> bool {
+        false
     }
 
     /// Whether the host holds its guests to one application
@@ -1185,6 +1204,27 @@ impl Injector {
             traced(code, modifiers, pressed, 0, "no-key");
             return;
         };
+        // **A Windows peer's Alt Gr is a left Control and then the right
+        // Alt**, as its platform represents the third-level shift, and both
+        // messages carry the mask's left-Control bit; a held Alt Gr repeats as
+        // the same pair. Where the platform does not make Alt Gr of the two,
+        // the right Alt is the shift by itself and the Control held with it
+        // would type every glyph of the third level as a control chord. So
+        // there a left Control the mask reports is not pressed under a held
+        // right Alt, and one held already is let go as the right Alt goes
+        // down; its release then finds nothing held. A macOS peer's Command
+        // sent as left Control's code carries the Command bit, not that one.
+        // **A left Control and the right Alt held together on purpose arrive
+        // as the right Alt alone**: the messages are the same either way.
+        let alt_gr =
+            pressed && modifiers & MOD_LEFT_CTRL != 0 && !out.makes_alt_gr_of_control_and_alt();
+        if alt_gr
+            && usage::key_code(USAGE_LEFT_CTRL) == Some(key)
+            && self.holds_any(&[USAGE_RIGHT_ALT])
+        {
+            traced(code, modifiers, pressed, key, "alt-gr");
+            return;
+        }
         // An Alt let go ends a run of Tabs under it, as a key with no Alt down
         // anywhere does: the next Tab under an Alt starts the order afresh.
         let alt = modifiers & MOD_ALT != 0 || self.holds_any(&USAGE_ALTS);
@@ -1266,6 +1306,18 @@ impl Injector {
 
         self.used = 0;
         self.lock_sync(modifiers, key, host);
+        // The Control of an Alt Gr goes up in the right Alt's own batch,
+        // ahead of it, so the shift never reaches the desktop under it.
+        if alt_gr
+            && usage::key_code(USAGE_RIGHT_ALT) == Some(key)
+            && let Some(control) = usage::key_code(USAGE_LEFT_CTRL)
+            && let Some(control_held) = self.keys.get_mut(usize::from(control))
+            && *control_held
+        {
+            *control_held = false;
+            lowlat_common::log_debug!("inject: left control let go for alt gr, key={control}");
+            self.key_events(USAGE_LEFT_CTRL, control, false);
+        }
         self.key_events(peer_code, key, pressed);
         if tapped {
             self.key_events(peer_code, key, false);
@@ -2097,6 +2149,8 @@ mod tests {
         cancelled: Vec<Device>,
         /// The characters typed.
         typed: Vec<char>,
+        /// A platform that makes Alt Gr of a left Control and the right Alt.
+        alt_gr_of_pair: bool,
     }
 
     impl Sink for Recorder {
@@ -2131,6 +2185,10 @@ mod tests {
 
         fn host_locks(&self) -> Option<Locks> {
             self.locks
+        }
+
+        fn makes_alt_gr_of_control_and_alt(&self) -> bool {
+            self.alt_gr_of_pair
         }
 
         fn scoped(&self) -> bool {
@@ -2521,6 +2579,131 @@ mod tests {
         inject.on_control(&control(op::KEYBOARD, 23, 0, 1), &mut out);
         assert_eq!(out.keys_at(0), Vec::<u16>::new());
         assert_eq!(out.keys_at(1), vec![20]);
+    }
+
+    /// The key strokes written, in order: each key with 1 for down, 0 for up.
+    fn strokes(out: &Recorder) -> Vec<(u16, i32)> {
+        out.all()
+            .into_iter()
+            .filter(|e| e.kind == EV_KEY)
+            .map(|e| (e.code, e.value))
+            .collect()
+    }
+
+    /// The key the table gives one of the peer's codes, which differs between
+    /// platforms for the right-hand modifiers.
+    fn key_of(peer_code: u16) -> u16 {
+        usage::key_code(peer_code).unwrap()
+    }
+
+    /// **A Windows peer's Alt Gr reaches this host as the right Alt alone.**
+    /// The left Control it sends first, its mask reporting it, goes down and
+    /// comes up again in the right Alt's batch, ahead of it; the pair's
+    /// repeats press no Control; the letter under it is pressed under the
+    /// shift alone; and the Control's release finds nothing held. The codes
+    /// and masks are such a peer's on a German layout with Num Lock on: Alt Gr
+    /// and q, which is `@` there.
+    #[test]
+    fn a_windows_peers_alt_gr_is_the_right_alt_alone() {
+        let (mut inject, mut out) = (injector(), Recorder::default());
+        const NUM: u32 = 0x1000;
+        const LCTRL: u32 = 0x40;
+        const RALT: u32 = 0x200;
+        let (ctrl, alt, q) = (key_of(224), key_of(230), key_of(20));
+        inject.on_control(&control(op::KEYBOARD, 224, NUM | LCTRL, 1), &mut out);
+        inject.on_control(&control(op::KEYBOARD, 230, NUM | RALT | LCTRL, 1), &mut out);
+        assert_eq!(strokes(&out), vec![(ctrl, 1), (ctrl, 0), (alt, 1)]);
+        assert_eq!(
+            out.batches.len(),
+            2,
+            "the Control let go apart from the Alt"
+        );
+
+        out.batches.clear();
+        for _ in 0..3 {
+            inject.on_control(&control(op::KEYBOARD, 224, NUM | RALT | LCTRL, 1), &mut out);
+            inject.on_control(&control(op::KEYBOARD, 230, NUM | RALT | LCTRL, 1), &mut out);
+        }
+        inject.on_control(&control(op::KEYBOARD, 20, NUM | RALT | LCTRL, 1), &mut out);
+        inject.on_control(&control(op::KEYBOARD, 20, NUM | RALT | LCTRL, 0), &mut out);
+        assert!(
+            !out.keys_at(1).contains(&ctrl),
+            "a repeat pressed the Control"
+        );
+        assert_eq!(out.keys_at(0), vec![q]);
+
+        // Let go as the peer lets go: the Control, then the right Alt.
+        out.batches.clear();
+        inject.on_control(&control(op::KEYBOARD, 224, NUM | RALT, 0), &mut out);
+        inject.on_control(&control(op::KEYBOARD, 230, NUM, 0), &mut out);
+        assert_eq!(strokes(&out), vec![(alt, 0)]);
+
+        out.batches.clear();
+        inject.release_all(&mut out);
+        assert!(out.batches.is_empty(), "something was still held");
+    }
+
+    /// **A left Control its mask reports never goes down under a held right
+    /// Alt**: the pair in the other order, Alt Gr held first and the Control
+    /// added under it. Its release leaves nothing behind.
+    #[test]
+    fn a_left_control_pressed_under_a_held_right_alt_never_goes_down() {
+        let (mut inject, mut out) = (injector(), Recorder::default());
+        inject.on_control(&control(op::KEYBOARD, 230, 0x200, 1), &mut out);
+        inject.on_control(&control(op::KEYBOARD, 224, 0x240, 1), &mut out);
+        assert_eq!(out.keys_at(1), vec![key_of(230)]);
+        inject.on_control(&control(op::KEYBOARD, 224, 0x200, 0), &mut out);
+        assert_eq!(
+            out.keys_at(0),
+            Vec::<u16>::new(),
+            "the dropped press left a release"
+        );
+    }
+
+    /// **Only a left Control its mask reports is taken for Alt Gr's.** A
+    /// macOS peer's Command, sent as left Control's code under the Command
+    /// bit, stays held with its right Option in either order; and the right
+    /// Control is never one of the pair.
+    #[test]
+    fn a_control_the_mask_does_not_report_is_not_alt_grs() {
+        let (mut inject, mut out) = (injector(), Recorder::default());
+        const LGUI: u32 = 0x400;
+        const RALT: u32 = 0x200;
+        let (ctrl, alt, right_ctrl) = (key_of(224), key_of(230), key_of(228));
+        let again = |inject: &mut Injector, out: &mut Recorder| {
+            inject.release_all(out);
+            out.batches.clear();
+        };
+        inject.on_control(&control(op::KEYBOARD, 224, LGUI, 1), &mut out);
+        inject.on_control(&control(op::KEYBOARD, 230, LGUI | RALT, 1), &mut out);
+        assert_eq!(strokes(&out), vec![(ctrl, 1), (alt, 1)]);
+
+        again(&mut inject, &mut out);
+        inject.on_control(&control(op::KEYBOARD, 230, RALT, 1), &mut out);
+        inject.on_control(&control(op::KEYBOARD, 224, LGUI | RALT, 1), &mut out);
+        assert_eq!(strokes(&out), vec![(alt, 1), (ctrl, 1)]);
+
+        again(&mut inject, &mut out);
+        inject.on_control(&control(op::KEYBOARD, 228, 0x80, 1), &mut out);
+        inject.on_control(&control(op::KEYBOARD, 230, 0x80 | RALT, 1), &mut out);
+        assert_eq!(strokes(&out), vec![(right_ctrl, 1), (alt, 1)]);
+    }
+
+    /// **Where the platform makes Alt Gr of the pair itself, both keys go as
+    /// they come**, the repeats too: Windows turns a left Control held with
+    /// the right Alt into the shift on any layout that has one.
+    #[test]
+    fn alt_gr_goes_as_sent_where_the_platform_makes_it_of_the_pair() {
+        let mut out = Recorder {
+            alt_gr_of_pair: true,
+            ..Recorder::default()
+        };
+        let mut inject = injector();
+        inject.on_control(&control(op::KEYBOARD, 224, 0x1040, 1), &mut out);
+        inject.on_control(&control(op::KEYBOARD, 230, 0x1240, 1), &mut out);
+        inject.on_control(&control(op::KEYBOARD, 224, 0x1240, 1), &mut out);
+        let (ctrl, alt) = (key_of(224), key_of(230));
+        assert_eq!(strokes(&out), vec![(ctrl, 1), (alt, 1), (ctrl, 1)]);
     }
 
     /// **A key pressed under Command goes down and up at once**, its release

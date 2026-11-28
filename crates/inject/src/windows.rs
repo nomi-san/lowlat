@@ -1696,6 +1696,14 @@ impl Sink for Devices {
             caps: on(VK_CAPITAL),
         })
     }
+
+    /// **The system makes Alt Gr of a left Control held with the right Alt**
+    /// on a layout that has one, from the input call and the input driver's
+    /// keyboard alike, so the pair a Windows peer sends for it goes as it
+    /// comes.
+    fn makes_alt_gr_of_control_and_alt(&self) -> bool {
+        true
+    }
 }
 
 /// Whether a text console would turn the attention chord into a restart.
