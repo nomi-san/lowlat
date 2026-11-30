@@ -235,7 +235,13 @@ impl<'a> Encoder<'a> {
         options.set(c"sc_threshold", "0");
         options.set(c"bf", "0");
         options.set(c"refs", "1");
-        options.set(c"threads", "auto");
+        // **Half the cores, not all of them.** The application being streamed
+        // draws on the same cores, and `auto` takes one and a half threads a
+        // core, each a slice that codes a little worse than a whole picture.
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |cores| cores.get() / 2)
+            .clamp(1, 4);
+        options.set(c"threads", &threads.to_string());
         // **Slices, never frames.** Frame threads hold a picture per thread,
         // which is that many frames of delay.
         options.set(c"thread_type", "slice");
@@ -324,6 +330,10 @@ impl<'a> Encoder<'a> {
 
 impl EncoderTrait for Encoder<'_> {
     type Error = Error;
+
+    fn codes_on_processor(&self) -> bool {
+        true
+    }
 
     fn submit(
         &mut self,
