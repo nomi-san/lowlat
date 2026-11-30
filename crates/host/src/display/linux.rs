@@ -169,6 +169,9 @@ pub enum Registration {
     Open { surface: u32 },
     /// A slot of the encoder's own ring, which the conversion wrote directly.
     Vulkan { slot: usize },
+    /// A picture in system memory, which the processor's conversion wrote and
+    /// the processor's encoder reads.
+    System(lowlat_capture::system::Nv12),
 }
 
 impl core::fmt::Debug for Registration {
@@ -177,6 +180,7 @@ impl core::fmt::Debug for Registration {
             Self::Vendor { .. } => f.write_str("Vendor"),
             Self::Open { surface } => write!(f, "Open({surface})"),
             Self::Vulkan { slot } => write!(f, "Vulkan({slot})"),
+            Self::System(picture) => write!(f, "System({}x{})", picture.width, picture.height),
         }
     }
 }
@@ -248,6 +252,9 @@ pub enum Register<'a> {
         device: vulkan::Device,
         targets: Vec<lowlat_capture::convert::TargetRef>,
     },
+    /// The processor's encoder, which takes a picture in system memory: the
+    /// conversion runs on the processor too, and nothing is registered.
+    System,
 }
 
 impl core::fmt::Debug for Register<'_> {
@@ -256,6 +263,7 @@ impl core::fmt::Debug for Register<'_> {
             Self::Vendor(_) => f.write_str("Vendor"),
             Self::Open(_) => f.write_str("Open"),
             Self::VulkanRing { targets, .. } => write!(f, "VulkanRing({})", targets.len()),
+            Self::System => f.write_str("System"),
         }
     }
 }
@@ -272,6 +280,20 @@ enum Pipeline {
     /// The compute interface converting into an encoder's own ring.
     VulkanRing(Box<VulkanRing>),
     Gl(Box<Gl>),
+    /// The processor, for a display with no compute interface behind it.
+    System(Box<System>),
+}
+
+/// The processor's half: the buffers mapped rather than imported, and the
+/// pictures written in system memory.
+struct System {
+    imports: HashMap<u64, lowlat_capture::system::Mapped>,
+    targets: Vec<Registration>,
+    /// Two rows of the source, copied out of the mapping before they are read.
+    rows: Vec<u8>,
+    /// What the conversion that ran inside `submit` came to, handed out by
+    /// `collect`: this tier has no split either.
+    ready: Option<lowlat_capture::convert::Digest>,
 }
 
 /// The primary interface's half.
@@ -321,6 +343,7 @@ impl Pipeline {
             Self::Vulkan(vk) => vk.targets.len(),
             Self::VulkanRing(ring) => ring.targets.len(),
             Self::Gl(gl) => gl.targets.len(),
+            Self::System(system) => system.targets.len(),
         }
     }
 
@@ -330,6 +353,7 @@ impl Pipeline {
             Self::Vulkan(vk) => vk.imports.contains_key(&key),
             Self::VulkanRing(ring) => ring.imports.contains_key(&key),
             Self::Gl(gl) => gl.imports.contains_key(&key),
+            Self::System(system) => system.imports.contains_key(&key),
         }
     }
 
@@ -339,6 +363,7 @@ impl Pipeline {
             Self::Vulkan(vk) => vk.imports.len(),
             Self::VulkanRing(ring) => ring.imports.len(),
             Self::Gl(gl) => gl.imports.len(),
+            Self::System(system) => system.imports.len(),
         }
     }
 
@@ -375,6 +400,8 @@ impl Pipeline {
                 drop(fd);
                 gl.imports.insert(key, imported);
             }
+            // Mapped in `Display::ensure_import`, with the buffer's layout.
+            Self::System(_) => return Err(Error::NotTogether),
         }
         Ok(())
     }
@@ -397,6 +424,7 @@ impl Pipeline {
                     gl.device.release(imported);
                 }
             }
+            Self::System(system) => system.imports.clear(),
         }
     }
 
@@ -437,6 +465,14 @@ impl Pipeline {
                 gl.ready = Some(digest);
                 Ok(())
             }
+            Self::System(system) => {
+                let source = system.imports.get(&key).ok_or(Error::Register)?;
+                let Some(Registration::System(picture)) = system.targets.get_mut(slot) else {
+                    return Err(Error::Register);
+                };
+                system.ready = Some(picture.convert(source, &mut system.rows));
+                Ok(())
+            }
         }
     }
 
@@ -452,6 +488,7 @@ impl Pipeline {
             Self::Vulkan(vk) => vk.converter.collect(&vk.device).map_err(Error::Convert),
             Self::VulkanRing(ring) => ring.converter.collect(&ring.device).map_err(Error::Convert),
             Self::Gl(gl) => Ok(gl.ready.take()),
+            Self::System(system) => Ok(system.ready.take()),
         }
     }
 
@@ -500,6 +537,7 @@ impl Pipeline {
                 Ok(())
             }
             Self::Gl(_) => Ok(()),
+            Self::System(_) => Ok(()),
         }
     }
 
@@ -509,6 +547,7 @@ impl Pipeline {
             Self::Vulkan(vk) => vk.targets.get(slot).map(Slot::registration),
             Self::VulkanRing(ring) => ring.registrations.get(slot),
             Self::Gl(gl) => gl.targets.get(slot).map(|target| &target.registration),
+            Self::System(system) => system.targets.get(slot),
         }
     }
 
@@ -518,6 +557,7 @@ impl Pipeline {
             Self::Vulkan(vk) => vk.device.name(),
             Self::VulkanRing(ring) => format!("{} (ring)", ring.device.name()),
             Self::Gl(gl) => gl.device.name().to_string(),
+            Self::System(_) => "the processor".to_string(),
         }
     }
 
@@ -557,6 +597,10 @@ impl Pipeline {
                 for region in gl.regions.drain(..) {
                     card.release_linear(region);
                 }
+            }
+            Self::System(system) => {
+                system.imports.clear();
+                system.targets.clear();
             }
         }
     }
@@ -732,6 +776,8 @@ impl Display {
                         }))
                     })
             }
+        } else if let Register::System = register {
+            Self::build_system(depth, colour, chroma_444, &layout.primary)
         } else {
             match backend {
                 Some(lowlat_capture::Backend::Vulkan) => {
@@ -852,7 +898,7 @@ impl Display {
                         }
                         // Routed before the backends are chosen; reaching it
                         // here is a construction error, not a pairing.
-                        Register::VulkanRing { .. } => Err(Error::NotTogether),
+                        Register::VulkanRing { .. } | Register::System => Err(Error::NotTogether),
                     }?;
                     Slot::Nv12(Target {
                         frame,
@@ -905,7 +951,9 @@ impl Display {
                 // The third interface codes no full chroma on any measured
                 // part, so the pairing is refused rather than silently built
                 // subsampled.
-                (true, Register::VulkanRing { .. }) => return Err(Error::NotTogether),
+                (true, Register::VulkanRing { .. } | Register::System) => {
+                    return Err(Error::NotTogether);
+                }
             };
             targets.push(slot);
         }
@@ -983,6 +1031,46 @@ impl Display {
             imports: HashMap::new(),
             targets,
             regions,
+            ready: None,
+        })))
+    }
+
+    /// The processor's tier: pictures in system memory, eight-bit 4:2:0.
+    ///
+    /// **What the display shows is checked here, not at the first frame.** A
+    /// tiled buffer or a format with no packing would otherwise be found only
+    /// once a guest was already waiting for a picture.
+    fn build_system(
+        depth: usize,
+        colour: lowlat_capture::convert::Depth,
+        chroma_444: bool,
+        primary: &scanout::Framebuffer,
+    ) -> Result<Pipeline, Error> {
+        if colour.ten_bit() || chroma_444 {
+            return Err(Error::NotTogether);
+        }
+        if !lowlat_capture::system::reads(primary.format, primary.modifier) {
+            lowlat_common::log_error!(
+                "display: the processor reads linear 8888 and 2101010 buffers, and this one is \
+                 {:?} modifier={:#x}",
+                primary.format,
+                primary.modifier.map_or(0, u64::from)
+            );
+            return Err(Error::Capture(scanout::Error::UnknownFormat(
+                primary.format.0,
+            )));
+        }
+        Ok(Pipeline::System(Box::new(System {
+            imports: HashMap::new(),
+            targets: (0..depth.max(1))
+                .map(|_| {
+                    Registration::System(lowlat_capture::system::Nv12::new(
+                        primary.width,
+                        primary.height,
+                    ))
+                })
+                .collect(),
+            rows: Vec::new(),
             ready: None,
         })))
     }
@@ -1392,6 +1480,19 @@ impl Display {
         // unbounded map would be a leak.
         if self.pipeline.cached() >= IMPORTS {
             self.forget_imports();
+        }
+        // **The processor's tier maps rather than imports.**
+        if let Pipeline::System(system) = &mut self.pipeline {
+            let mapped = lowlat_capture::system::Mapped::new(
+                fd,
+                fb.width,
+                fb.height,
+                fb.format,
+                fb.modifier,
+                first,
+            )?;
+            system.imports.insert(key, mapped);
+            return Ok(key);
         }
         let planes: Vec<PlaneLayout> = fb
             .planes()

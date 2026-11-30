@@ -632,23 +632,14 @@ fn run_open(
     )
 }
 
-/// The software encoder, fed by the generated picture.
-///
-/// **No display yet.** Capture hands its pictures over on the device, and a
-/// software encoder needs them in system memory, which no capture path here
-/// produces; until one does, this streams the generated picture alone.
+/// The software encoder, fed by the display through the processor's
+/// conversion, or by the generated picture.
 fn run_software(
     shared: &Arc<Shared>,
     arrivals: &mpsc::Receiver<Join>,
     config: Config,
     roster: &mut Roster,
 ) -> Exit {
-    if config.display {
-        lowlat_common::log_error!(
-            "stream: the software encoder takes no display yet, only the generated picture"
-        );
-        return Exit::Failed(status::CAPTURE_UNAVAILABLE);
-    }
     // **What it cannot code is refused, not coded as something else**, so the
     // stream takes the preference off and comes back.
     if config.ten_bit || config.chroma_444 {
@@ -663,9 +654,28 @@ fn run_software(
         lowlat_common::log_warn!("stream: the software encoder codes H.264 only");
         return Exit::Failed(status::ENCODER_CAPABILITIES);
     }
-    shared.publish_picture(config.width, config.height);
+    // **The size the display settled on**, as the other backends take it.
+    let (width, height, refresh_hz) = if config.display {
+        match await_display(config.output.as_deref()) {
+            Some(shape) => shape,
+            None => {
+                lowlat_common::log_warn!(
+                    "stream: nothing has been scanning out for {:.0}s",
+                    DISPLAY_WAIT.as_secs_f64()
+                );
+                return Exit::NoDisplay;
+            }
+        }
+    } else {
+        (config.width, config.height, 0)
+    };
+    // The encoder codes whole chroma blocks; an odd display repeats its edge.
+    let (width, height) = (width.next_multiple_of(2), height.next_multiple_of(2));
+    shared.publish_picture(width, height);
     let config = Config {
-        fps: settle_pace(shared, shared.asked_fps(), 0),
+        width,
+        height,
+        fps: settle_pace(shared, shared.asked_fps(), refresh_hz),
         ..config
     };
     let lavc = match lowlat_encode::software::Library::load(None) {
@@ -693,7 +703,33 @@ fn run_software(
             return Exit::Failed(status::ENCODER_CAPABILITIES);
         }
     };
-    encode_loop(shared, arrivals, config, roster, &mut encoder, None, None)
+    let mut desktop = if config.display {
+        match crate::display::Display::open(
+            ENCODE_DEPTH,
+            colour_of(&config),
+            false,
+            config.output.as_deref(),
+            None,
+            crate::display::Register::System,
+        ) {
+            Ok(desktop) => Some(desktop),
+            Err(error) => {
+                lowlat_common::log_error!("stream: the display could not be opened, {error}");
+                return Exit::Failed(status::CAPTURE_UNAVAILABLE);
+            }
+        }
+    } else {
+        None
+    };
+    encode_loop(
+        shared,
+        arrivals,
+        config,
+        roster,
+        &mut encoder,
+        desktop.as_mut(),
+        None,
+    )
 }
 
 fn run_vendor(
@@ -875,15 +911,19 @@ impl FromDevice for lowlat_encode::vaapi::Encoder<'_> {
     }
 }
 
-/// **Nothing is on a device for it to take**: its frames come in system
-/// memory, through the trait.
+/// **Its device is the processor**: the picture the conversion wrote in
+/// system memory, handed to it through the trait like a generated one.
 impl FromDevice for lowlat_encode::software::Encoder<'_> {
     fn submit_from_device(
         &mut self,
-        _registration: &crate::display::Registration,
-        _force_keyframe: bool,
+        registration: &crate::display::Registration,
+        force_keyframe: bool,
     ) -> bool {
-        false
+        let crate::display::Registration::System(picture) = registration else {
+            return false;
+        };
+        let frame = picture.frame(lowlat_common::clock::Time::now(), 0);
+        lowlat_encode::Encoder::submit(self, &frame, force_keyframe).is_ok()
     }
 }
 
