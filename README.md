@@ -175,8 +175,11 @@ cargo clippy --all-targets -- -D warnings
 ```
 
 Hosting needs a GPU with a hardware encoder reached through NVENC, VA-API or Vulkan Video,
-and a display device the process may read; there is no software encoder, and a machine without
-a hardware path is refused with the stage that failed named. The matrix of what hosts is
+and a display device the process may read; a machine without a hardware path is refused with the
+stage that failed named. The exception is chosen by hand: `--encoder software` codes H.264 on the
+processor through the machine's own libavcodec, from a linear scanout converted on the processor
+too, which is how a machine with no GPU hosts ([docs/07-platforms.md](docs/07-platforms.md)
+§2.3); `libx264` needs the `gpl-libavcodec` feature. The matrix of what hosts is
 [docs/09-compatibility.md](docs/09-compatibility.md). Every encoder and graphics interface is
 loaded at runtime, so the build has no such requirement and the tests run without a GPU
 against a synthetic source.

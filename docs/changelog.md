@@ -3,6 +3,31 @@
 Newest first. One entry per phase; approach changes and gate revisions go in
 [impl-plan.md](impl-plan.md) instead.
 
+## 2026-11-30 - A host with no GPU: the software encoder and the processor's conversion
+
+### Added
+- **The software encoder** ([05 §4](05-host.md)), chosen with `--encoder software`: the machine's
+  own libavcodec through the loader the client's decoder already uses, which now resolves the
+  encode entry points too and reads where a frame keeps its picture type and timestamp off a
+  fresh frame, since one major dropped the field before them. `libx264`, then `libopenh264`.
+  **HEVC is refused, not coded**: measured at 42 ms a picture at 1080p on four cores against
+  10.6 for H.264, so the stream drops it as any preference a device cannot meet.
+- **The processor's conversion** ([07 §2.3](07-platforms.md)): a linear scanout mapped and
+  converted on the processor, in bands on every core, as a fourth pipeline beside the two
+  interfaces and the ring; its picture reaches the software encoder through the display's
+  registration, as a hardware encoder's does.
+
+### Checked
+- **A stock client on Android against KDE Plasma on Wayland, KWin compositing in software**
+  (`KWIN_COMPOSE=Q`), no compute interface in use: the desktop streamed, pointer and buttons
+  reached it through the kernel, sound reached the guest, the session helper connected with its
+  four capabilities, and the host, its helper and the desktop came back unattended across a
+  restart. 1024x768 moving throughout: conversion 1.1 ms, encode 3.6 ms.
+
+### Not run
+- 1080p live (no display here goes that large; converted from memory in 3.0 ms), a virtual
+  machine's own display device, and a game taking the pointer.
+
 ## 2026-11-28 - A Windows peer's Alt Gr on a Linux host
 
 ### Fixed

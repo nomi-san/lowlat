@@ -103,6 +103,31 @@ It is also the safest to bring up first, for a reason that has nothing to do wit
 software virtual display driver has no vendor-specific buffer export behavior, so it sidesteps
 §3 entirely.
 
+### §2.3 A display with no compute interface: the processor's conversion
+
+*Added 2026-11-30.* **A machine with no GPU still scans out**: a virtual machine's display
+device, or a compositor drawing in software, presents a linear buffer through the same display
+device, and the capture reads it as it reads any other. What it lacks is the conversion tier
+(§3 of [09](09-compatibility.md)), so under the software encoder -- and only there, since that is
+the one encoder that takes a picture in system memory ([05 §4](05-host.md)) -- the buffer is
+mapped through its exported descriptor and converted on the processor: BT.709, limited range,
+chroma from each 2x2 block's average, the transform the shaders implement and checked against
+the same reference. **Only linear layouts are read**; a tiled buffer read row by row is a
+scrambled picture that converts and encodes without complaint, so anything else is refused when
+the display opens. Rows are converted in bands, one per core, while the encoder is idle.
+
+Measured on four cores, a compositor drawing in software and scanning out linear `XRGB8888`:
+
+| picture | conversion | encode | the host's share of the processor |
+|---|---|---|---|
+| 1024x768, moving throughout | 1.1 ms | 3.6 ms | about a quarter of one core |
+| 1920x1080, converted from memory | 3.0 ms | 10.6 ms (the generated picture) | not run live: no display here goes that large |
+
+**A buffer the device does not map through its export is refused**: measured on one vendor's
+console framebuffer, carved out of memory the device reserved. A virtual display whose device
+cannot export its buffers at all is not reached either; which virtual devices export them is not
+measured.
+
 ## §3 The open question, and what closes it
 
 **Scanout capture depends on exporting the display device's framebuffer as a shareable buffer,
