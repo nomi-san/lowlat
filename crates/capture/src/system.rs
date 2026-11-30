@@ -226,7 +226,25 @@ pub struct Nv12 {
     pub luma: Vec<u8>,
     /// Half resolution both ways, blue difference first, the width to a row.
     pub chroma: Vec<u8>,
+    /// The source rows this picture was last converted from, packed.
+    seen: Vec<u8>,
+    /// A digest of each stripe of `seen`.
+    stripes: Vec<Digest>,
+    /// How `seen` was read: anything else converts every stripe.
+    seen_as: Option<(Packing, usize)>,
 }
+
+/// Rows compared, and converted, as one.
+///
+/// **A stripe that reads as it did is not converted again.** The conversion
+/// is most of what a picture costs here, and on a desktop most of the picture
+/// is the same as last time: a still screen converts nothing, a game drawing
+/// at half the capture rate converts every other picture. Comparing costs the
+/// read the conversion makes anyway and a comparison in cache.
+///
+/// Sixteen rows: a cursor or a line of text touches one or two, and the
+/// per-stripe overhead stays far below the conversion it saves.
+const STRIPE_ROWS: usize = 16;
 
 impl Nv12 {
     /// A picture of this size, black, which the first conversion overwrites.
@@ -240,6 +258,9 @@ impl Nv12 {
             height,
             luma: vec![16; size],
             chroma: vec![128; size / 2],
+            seen: Vec::new(),
+            stripes: Vec::new(),
+            seen_as: None,
         }
     }
 
@@ -268,63 +289,94 @@ impl Nv12 {
     /// buffer is often mapped uncached, and the copy reads it in the long
     /// sequential runs such memory is only fast at.
     ///
-    /// **Bands of rows on every core.** One core converts 1080p in several
+    /// **Only the stripes that changed since this picture was last converted
+    /// are converted** ([`STRIPE_ROWS`]). The digest is of the source, so the
+    /// same screen gives the same answer whichever picture it lands in.
+    ///
+    /// **Bands of stripes on every core.** One core converts 1080p in several
     /// milliseconds, which with the encode after it does not fit a frame at
     /// sixty; the encoder is idle while this runs, so the cores are free.
     pub fn convert(&mut self, source: &Mapped, rows: &mut Vec<u8>) -> Digest {
-        source.sync(SYNC_START);
         let width = self.width as usize;
-        let pairs = (self.height as usize) / 2;
+        let height = self.height as usize;
         let row_bytes = (source.width as usize).min(width) * 4;
+        if row_bytes == 0 || height == 0 {
+            return Digest(SEED);
+        }
+        source.sync(SYNC_START);
+        let stripes = height.div_ceil(STRIPE_ROWS);
+        let layout = Some((source.packing, row_bytes));
+        let fresh = self.seen_as != layout;
+        if fresh {
+            self.seen.clear();
+            self.seen.resize(row_bytes * height, 0);
+            self.stripes.clear();
+            self.stripes.resize(stripes, Digest(SEED));
+            self.seen_as = layout;
+        }
         let bands = std::thread::available_parallelism()
             .map_or(1, usize::from)
             .clamp(1, MAX_BANDS)
-            .min(pairs.max(1));
-        let per_band = pairs.div_ceil(bands).max(1);
-        rows.resize(row_bytes * 2 * bands, 0);
+            .min(stripes);
+        let per_band = stripes.div_ceil(bands).max(1);
+        rows.resize(row_bytes * STRIPE_ROWS * bands, 0);
 
-        let mut digests = [Digest(0); MAX_BANDS];
         std::thread::scope(|scope| {
-            let lumas = self.luma.chunks_mut(per_band * 2 * width);
-            let chromas = self.chroma.chunks_mut(per_band * width);
-            let scratch = rows.chunks_mut(row_bytes * 2);
+            let lumas = self.luma.chunks_mut(per_band * STRIPE_ROWS * width);
+            let chromas = self.chroma.chunks_mut(per_band * STRIPE_ROWS / 2 * width);
+            let seen = self.seen.chunks_mut(per_band * STRIPE_ROWS * row_bytes);
+            let digests = self.stripes.chunks_mut(per_band);
+            let scratch = rows.chunks_mut(row_bytes * STRIPE_ROWS);
             let mut work = lumas
                 .zip(chromas)
+                .zip(seen)
+                .zip(digests)
                 .zip(scratch)
-                .zip(digests.iter_mut())
-                .enumerate();
+                .enumerate()
+                .map(|(band, ((((luma, chroma), seen), digests), scratch))| Band {
+                    first_row: band * per_band * STRIPE_ROWS,
+                    luma,
+                    chroma,
+                    seen,
+                    digests,
+                    scratch,
+                });
             // The first band runs here, so one fewer thread is started.
             let first = work.next();
-            for (band, (((luma, chroma), rows), digest)) in work {
-                scope.spawn(move || {
-                    *digest = convert_band(source, band * per_band, luma, chroma, rows, width);
-                });
+            for band in work {
+                scope.spawn(move || convert_band(source, band, width, fresh));
             }
-            if let Some((_, (((luma, chroma), rows), digest))) = first {
-                *digest = convert_band(source, 0, luma, chroma, rows, width);
+            if let Some(band) = first {
+                convert_band(source, band, width, fresh);
             }
         });
         source.sync(SYNC_END);
-        let mut hash = Digest(0xcbf2_9ce4_8422_2325);
-        for digest in digests.iter().take(bands) {
+        let mut hash = Digest(SEED);
+        for digest in &self.stripes {
             hash = mix(hash, &digest.0.to_le_bytes());
         }
         hash
     }
 }
 
+/// Where a digest starts.
+const SEED: u64 = 0xcbf2_9ce4_8422_2325;
+
 /// The most bands a picture is converted in.
 const MAX_BANDS: usize = 8;
 
-/// One band of row pairs, from `first_pair`, into its share of the planes.
-fn convert_band(
-    source: &Mapped,
-    first_pair: usize,
-    luma: &mut [u8],
-    chroma: &mut [u8],
-    rows: &mut [u8],
-    width: usize,
-) -> Digest {
+/// One band of stripes and its share of everything they are kept in.
+struct Band<'a> {
+    first_row: usize,
+    luma: &'a mut [u8],
+    chroma: &'a mut [u8],
+    seen: &'a mut [u8],
+    digests: &'a mut [Digest],
+    scratch: &'a mut [u8],
+}
+
+/// Read one band's stripes, and convert the ones that changed.
+fn convert_band(source: &Mapped, band: Band<'_>, width: usize, fresh: bool) {
     let pitch = source.pitch;
     let packing = source.packing;
     let bytes = source.bytes();
@@ -332,39 +384,48 @@ fn convert_band(
     let source_width = (source.width as usize).min(width);
     let last_row = (source.height as usize).saturating_sub(1);
     let row_bytes = source_width * 4;
-    let (first, second) = rows.split_at_mut(row_bytes);
-    let mut hash = Digest(0xcbf2_9ce4_8422_2325);
-    for (at, (luma, chroma)) in luma
-        .chunks_exact_mut(width * 2)
-        .zip(chroma.chunks_exact_mut(width))
-        .enumerate()
-    {
-        let pair = first_pair + at;
-        for (into, y) in [
-            (&mut *first, (pair * 2).min(last_row)),
-            (&mut *second, (pair * 2 + 1).min(last_row)),
-        ] {
-            let start = y * pitch;
+    let stripes = band
+        .luma
+        .chunks_mut(STRIPE_ROWS * width)
+        .zip(band.chroma.chunks_mut(STRIPE_ROWS / 2 * width))
+        .zip(band.seen.chunks_mut(STRIPE_ROWS * row_bytes))
+        .zip(band.digests.iter_mut())
+        .enumerate();
+    for (stripe, (((luma, chroma), seen), digest)) in stripes {
+        let top = band.first_row + stripe * STRIPE_ROWS;
+        let Some(read) = band.scratch.get_mut(..seen.len()) else {
+            continue;
+        };
+        for (at, into) in read.chunks_exact_mut(row_bytes).enumerate() {
+            let start = (top + at).min(last_row) * pitch;
             match bytes.get(start..start + row_bytes) {
                 Some(row) => into.copy_from_slice(row),
                 None => into.fill(0),
             }
         }
-        let (luma_top, luma_bottom) = luma.split_at_mut(width);
-        convert_pair(
-            packing,
-            first,
-            second,
-            source_width,
-            luma_top,
-            luma_bottom,
-            chroma,
-        );
-        hash = mix(hash, luma_top);
-        hash = mix(hash, luma_bottom);
-        hash = mix(hash, chroma);
+        if !fresh && *read == *seen {
+            continue;
+        }
+        seen.copy_from_slice(read);
+        *digest = mix(Digest(SEED), seen);
+        for ((pair, luma), chroma) in seen
+            .chunks_exact(row_bytes * 2)
+            .zip(luma.chunks_exact_mut(width * 2))
+            .zip(chroma.chunks_exact_mut(width))
+        {
+            let (top, bottom) = pair.split_at(row_bytes);
+            let (luma_top, luma_bottom) = luma.split_at_mut(width);
+            convert_pair(
+                packing,
+                top,
+                bottom,
+                source_width,
+                luma_top,
+                luma_bottom,
+                chroma,
+            );
+        }
     }
-    hash
 }
 
 /// Two source rows into two luma rows and one chroma row.
@@ -461,38 +522,76 @@ mod tests {
         assert_eq!(Packing::Rgb30.rgb(&row, 0), (128, 0, 255));
     }
 
-    /// What converting a 1080p picture costs, from a mapping of ordinary
-    /// memory: `cargo test -p lowlat-capture --release -- --ignored
-    /// --nocapture convert_cost`.
-    #[test]
-    #[ignore = "a measurement, not a check"]
-    fn convert_cost() {
-        let (width, height) = (1920u32, 1080u32);
+    /// A picture of `width` x `height` in an anonymous file, mapped, with the
+    /// file kept to write it again.
+    fn mapped_picture(width: u32, height: u32, seed: usize) -> (Mapped, std::fs::File) {
         let pitch = width * 4;
         let length = (pitch * height) as usize;
         // SAFETY: a fresh anonymous file, written below before it is mapped.
-        let fd = unsafe { libc::memfd_create(c"lowlat-cost".as_ptr(), 0) };
+        let fd = unsafe { libc::memfd_create(c"lowlat-test".as_ptr(), 0) };
         assert!(fd >= 0);
         // SAFETY: the descriptor was just created and is owned from here on.
         let fd = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
         let file = std::fs::File::from(fd.try_clone().expect("cloned"));
         let pixels: Vec<u8> = (0..length)
-            .map(|i| u8::try_from(i * 7 % 251).unwrap_or(0))
+            .map(|i| u8::try_from((i + seed) * 7 % 251).unwrap_or(0))
             .collect();
         std::io::Write::write_all(&mut &file, &pixels).expect("written");
         let buffer = Buffer::for_test(pitch, 0);
         let mapped =
             Mapped::new(fd, width, height, Fourcc::XRGB8888, None, &buffer).expect("mapped");
+        (mapped, file)
+    }
+
+    /// **A picture converted in part is the picture converted whole**, and
+    /// says so: one pixel changed in the middle of a stripe gives the planes
+    /// and the digest a fresh conversion of the same screen gives.
+    #[test]
+    fn a_changed_stripe_converts_as_a_whole_picture() {
+        use std::os::unix::fs::FileExt;
+        // An odd height, so the last stripe is short and its last row repeats.
+        let (width, height) = (64u32, 37u32);
+        let (mapped, file) = mapped_picture(width, height, 0);
+        let mut rows = Vec::new();
+        let mut kept = Nv12::new(width, height);
+        let before = kept.convert(&mapped, &mut rows);
+        assert_eq!(kept.convert(&mapped, &mut rows), before, "a still screen");
+
+        file.write_all_at(&[255, 0, 0, 0], u64::from(20 * width * 4 + 9 * 4))
+            .expect("written");
+        let after = kept.convert(&mapped, &mut rows);
+        assert_ne!(after, before, "the change is seen");
+
+        let mut whole = Nv12::new(width, height);
+        assert_eq!(whole.convert(&mapped, &mut rows), after);
+        assert!(whole.luma == kept.luma, "luma as converted whole");
+        assert!(whole.chroma == kept.chroma, "chroma as converted whole");
+    }
+
+    /// What converting a 1080p picture costs, from a mapping of ordinary
+    /// memory, when every stripe changed and when none did: `cargo test -p
+    /// lowlat-capture --release -- --ignored --nocapture convert_cost`.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn convert_cost() {
+        let (width, height) = (1920u32, 1080u32);
+        let (one, _) = mapped_picture(width, height, 0);
+        let (other, _) = mapped_picture(width, height, 1);
         let mut picture = Nv12::new(width, height);
         let mut rows = Vec::new();
-        let first = picture.convert(&mapped, &mut rows);
-        let began = std::time::Instant::now();
+        let first = picture.convert(&one, &mut rows);
         let runs = 120;
+        let began = std::time::Instant::now();
         for _ in 0..runs {
-            assert_eq!(picture.convert(&mapped, &mut rows), first);
+            assert_eq!(picture.convert(&one, &mut rows), first);
         }
-        let each = began.elapsed().as_secs_f64() * 1000.0 / f64::from(runs);
-        eprintln!("convert 1920x1080: {each:.2} ms a picture");
+        let still = began.elapsed().as_secs_f64() * 1000.0 / f64::from(runs);
+        let began = std::time::Instant::now();
+        for run in 0..runs {
+            picture.convert(if run % 2 == 0 { &other } else { &one }, &mut rows);
+        }
+        let moving = began.elapsed().as_secs_f64() * 1000.0 / f64::from(runs);
+        eprintln!("convert 1920x1080: {moving:.2} ms changed, {still:.2} ms unchanged");
     }
 
     /// Anything not linear is refused, and so is a format with no packing.
