@@ -102,6 +102,19 @@ pub struct Buffer {
     pub offset: u32,
 }
 
+impl Buffer {
+    /// A buffer with no handle behind it, for a test that maps memory of its
+    /// own.
+    #[cfg(test)]
+    pub(crate) fn for_test(pitch: u32, offset: u32) -> Self {
+        Self {
+            handle: drm::buffer::Handle::from(core::num::NonZeroU32::MIN),
+            pitch,
+            offset,
+        }
+    }
+}
+
 /// What a plane is scanning out.
 #[derive(Debug, Clone)]
 pub struct Framebuffer {

@@ -189,8 +189,11 @@ impl Drop for Mapped {
 }
 
 // SAFETY: the mapping is read-only and owned by this value alone; moving it
-// to another thread moves the only reference.
+// to another thread moves the only reference, and sharing it shares only
+// reads of memory nothing here writes.
 unsafe impl Send for Mapped {}
+// SAFETY: as above; every access through a shared reference is a read.
+unsafe impl Sync for Mapped {}
 
 /// BT.709 limited range, sixteen bits of fraction.
 const Y_R: i32 = 11966;
@@ -264,48 +267,104 @@ impl Nv12 {
     /// **Rows are copied out of the mapping before they are read**: a scanout
     /// buffer is often mapped uncached, and the copy reads it in the long
     /// sequential runs such memory is only fast at.
+    ///
+    /// **Bands of rows on every core.** One core converts 1080p in several
+    /// milliseconds, which with the encode after it does not fit a frame at
+    /// sixty; the encoder is idle while this runs, so the cores are free.
     pub fn convert(&mut self, source: &Mapped, rows: &mut Vec<u8>) -> Digest {
         source.sync(SYNC_START);
-        let pitch = source.pitch;
-        let packing = source.packing;
-        let bytes = source.bytes();
         let width = self.width as usize;
-        // A source an odd pixel short repeats its last column and row.
-        let source_width = (source.width as usize).min(width);
-        let source_height = (source.height as usize).min(self.height as usize);
-        let row_bytes = source_width * 4;
-        rows.resize(row_bytes * 2, 0);
-        let mut hash = Digest(0xcbf2_9ce4_8422_2325);
+        let pairs = (self.height as usize) / 2;
+        let row_bytes = (source.width as usize).min(width) * 4;
+        let bands = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .clamp(1, MAX_BANDS)
+            .min(pairs.max(1));
+        let per_band = pairs.div_ceil(bands).max(1);
+        rows.resize(row_bytes * 2 * bands, 0);
 
-        for pair in 0..(self.height as usize) / 2 {
-            let top = (pair * 2).min(source_height.saturating_sub(1));
-            let bottom = (pair * 2 + 1).min(source_height.saturating_sub(1));
-            let (first, second) = rows.split_at_mut(row_bytes);
-            for (into, y) in [(&mut *first, top), (&mut *second, bottom)] {
-                let start = y * pitch;
-                match bytes.get(start..start + row_bytes) {
-                    Some(row) => into.copy_from_slice(row),
-                    None => into.fill(0),
-                }
+        let mut digests = [Digest(0); MAX_BANDS];
+        std::thread::scope(|scope| {
+            let lumas = self.luma.chunks_mut(per_band * 2 * width);
+            let chromas = self.chroma.chunks_mut(per_band * width);
+            let scratch = rows.chunks_mut(row_bytes * 2);
+            let mut work = lumas
+                .zip(chromas)
+                .zip(scratch)
+                .zip(digests.iter_mut())
+                .enumerate();
+            // The first band runs here, so one fewer thread is started.
+            let first = work.next();
+            for (band, (((luma, chroma), rows), digest)) in work {
+                scope.spawn(move || {
+                    *digest = convert_band(source, band * per_band, luma, chroma, rows, width);
+                });
             }
-            let luma = &mut self.luma[pair * 2 * width..(pair * 2 + 2) * width];
-            let (luma_top, luma_bottom) = luma.split_at_mut(width);
-            let chroma = &mut self.chroma[pair * width..(pair + 1) * width];
-            convert_pair(
-                packing,
-                first,
-                second,
-                source_width,
-                luma_top,
-                luma_bottom,
-                chroma,
-            );
-            hash = mix(hash, &self.luma[pair * 2 * width..(pair * 2 + 2) * width]);
-            hash = mix(hash, &self.chroma[pair * width..(pair + 1) * width]);
-        }
+            if let Some((_, (((luma, chroma), rows), digest))) = first {
+                *digest = convert_band(source, 0, luma, chroma, rows, width);
+            }
+        });
         source.sync(SYNC_END);
+        let mut hash = Digest(0xcbf2_9ce4_8422_2325);
+        for digest in digests.iter().take(bands) {
+            hash = mix(hash, &digest.0.to_le_bytes());
+        }
         hash
     }
+}
+
+/// The most bands a picture is converted in.
+const MAX_BANDS: usize = 8;
+
+/// One band of row pairs, from `first_pair`, into its share of the planes.
+fn convert_band(
+    source: &Mapped,
+    first_pair: usize,
+    luma: &mut [u8],
+    chroma: &mut [u8],
+    rows: &mut [u8],
+    width: usize,
+) -> Digest {
+    let pitch = source.pitch;
+    let packing = source.packing;
+    let bytes = source.bytes();
+    // A source an odd pixel short repeats its last column and row.
+    let source_width = (source.width as usize).min(width);
+    let last_row = (source.height as usize).saturating_sub(1);
+    let row_bytes = source_width * 4;
+    let (first, second) = rows.split_at_mut(row_bytes);
+    let mut hash = Digest(0xcbf2_9ce4_8422_2325);
+    for (at, (luma, chroma)) in luma
+        .chunks_exact_mut(width * 2)
+        .zip(chroma.chunks_exact_mut(width))
+        .enumerate()
+    {
+        let pair = first_pair + at;
+        for (into, y) in [
+            (&mut *first, (pair * 2).min(last_row)),
+            (&mut *second, (pair * 2 + 1).min(last_row)),
+        ] {
+            let start = y * pitch;
+            match bytes.get(start..start + row_bytes) {
+                Some(row) => into.copy_from_slice(row),
+                None => into.fill(0),
+            }
+        }
+        let (luma_top, luma_bottom) = luma.split_at_mut(width);
+        convert_pair(
+            packing,
+            first,
+            second,
+            source_width,
+            luma_top,
+            luma_bottom,
+            chroma,
+        );
+        hash = mix(hash, luma_top);
+        hash = mix(hash, luma_bottom);
+        hash = mix(hash, chroma);
+    }
+    hash
 }
 
 /// Two source rows into two luma rows and one chroma row.
@@ -400,6 +459,40 @@ mod tests {
         let row = word.to_le_bytes();
         assert_eq!(Packing::Bgr30.rgb(&row, 0), (255, 0, 128));
         assert_eq!(Packing::Rgb30.rgb(&row, 0), (128, 0, 255));
+    }
+
+    /// What converting a 1080p picture costs, from a mapping of ordinary
+    /// memory: `cargo test -p lowlat-capture --release -- --ignored
+    /// --nocapture convert_cost`.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn convert_cost() {
+        let (width, height) = (1920u32, 1080u32);
+        let pitch = width * 4;
+        let length = (pitch * height) as usize;
+        // SAFETY: a fresh anonymous file, written below before it is mapped.
+        let fd = unsafe { libc::memfd_create(c"lowlat-cost".as_ptr(), 0) };
+        assert!(fd >= 0);
+        // SAFETY: the descriptor was just created and is owned from here on.
+        let fd = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+        let file = std::fs::File::from(fd.try_clone().expect("cloned"));
+        let pixels: Vec<u8> = (0..length)
+            .map(|i| u8::try_from(i * 7 % 251).unwrap_or(0))
+            .collect();
+        std::io::Write::write_all(&mut &file, &pixels).expect("written");
+        let buffer = Buffer::for_test(pitch, 0);
+        let mapped =
+            Mapped::new(fd, width, height, Fourcc::XRGB8888, None, &buffer).expect("mapped");
+        let mut picture = Nv12::new(width, height);
+        let mut rows = Vec::new();
+        let first = picture.convert(&mapped, &mut rows);
+        let began = std::time::Instant::now();
+        let runs = 120;
+        for _ in 0..runs {
+            assert_eq!(picture.convert(&mapped, &mut rows), first);
+        }
+        let each = began.elapsed().as_secs_f64() * 1000.0 / f64::from(runs);
+        eprintln!("convert 1920x1080: {each:.2} ms a picture");
     }
 
     /// Anything not linear is refused, and so is a format with no packing.
