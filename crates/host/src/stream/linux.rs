@@ -655,6 +655,14 @@ fn run_software(
         lowlat_common::log_warn!("stream: the software encoder codes eight-bit 4:2:0 only");
         return Exit::Failed(status::ENCODER_CAPABILITIES);
     }
+    // **The first codec only.** The second on the processor is several times
+    // the frame budget -- measured 42 ms a picture at 1080p on four cores,
+    // where the first codes in a fraction of it -- so it is refused like any
+    // preference a device cannot meet, and the stream drops it.
+    if config.codec == Codec::H265 {
+        lowlat_common::log_warn!("stream: the software encoder codes H.264 only");
+        return Exit::Failed(status::ENCODER_CAPABILITIES);
+    }
     shared.publish_picture(config.width, config.height);
     let config = Config {
         fps: settle_pace(shared, shared.asked_fps(), 0),
