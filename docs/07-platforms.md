@@ -90,6 +90,19 @@ So the two signals are genuinely different states and neither substitutes for th
 Driving relative mode from the first would lock a guest's pointer because they shook the mouse,
 which is worse than not offering the feature. The helper is the only source of the second.
 
+*Added 2026-11-30:* **built for KDE Plasma.** The compositor knows whether the surface under the
+pointer holds a lock on it and offers no way to ask, so a plugin of ours runs inside it
+(`packaging/kwin-pointer`) and publishes the answer on the session bus -- `Locked` on
+`org.lowlat.Pointer` at `/LowlatPointer`, under the compositor's own name. The helper asks it
+twenty times a second, announces `pointer` when it answers at all, and says the state on change;
+the service takes it from the session in front of the display, and a helper that goes away takes
+the state with it. **A lock, not a confinement**: a confined pointer still moves absolutely inside
+its region. The plugin is built against the compositor that loads it, whose interface is its
+internal one, so an upgrade of the compositor is a rebuild. Measured with a stock client on
+Android and a page that locks the pointer without hiding it: the guest went to relative motion
+as the lock was taken and back to its own pointer as it was let go. A page that hides the pointer
+as well was already served by the plane ([05 §8.4](05-host.md)).
+
 ### §2.2 The virtual display path is the same code
 
 A kernel-provided virtual display presents as an ordinary display device, so **the scanout

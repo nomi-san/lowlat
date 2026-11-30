@@ -100,6 +100,21 @@ fn split(id: &str) -> (Option<&std::ffi::OsStr>, &str) {
 /// cycles more widely than expected cannot grow this without limit.
 const IMPORTS: usize = 8;
 
+/// Whether the session says an application has taken the pointer.
+///
+/// **Process-wide, because the session is.** The helper speaks for the session
+/// in front of the display, whichever display is open, and a display rebuilt
+/// around a mode change is still showing the same application.
+static TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What the session says about the pointer: taken by an application, or not.
+///
+/// **Cleared by the caller when the session stops saying anything**, so a
+/// helper that went away does not leave every guest in relative motion.
+pub fn set_pointer_taken(taken: bool) {
+    TAKEN.store(taken, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// How many display nodes to look at. More than any machine here has, and the
 /// search stops at the first that is scanning out.
 const NODES: u32 = 8;
@@ -1546,11 +1561,11 @@ impl Display {
         }
     }
 
-    /// Whether something holds the pointer's motion: never said here, as
-    /// nothing below the session reports the intent (docs/05-host.md section
-    /// 8.2).
+    /// Whether something holds the pointer's motion: what the session said
+    /// last, since nothing below it reports the intent (docs/05-host.md
+    /// section 8.2, docs/07-platforms.md section 2.1).
     pub fn relative(&self) -> bool {
-        false
+        TAKEN.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Whether anything is still plugged into the device being captured.

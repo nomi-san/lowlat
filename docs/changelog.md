@@ -3,6 +3,23 @@
 Newest first. One entry per phase; approach changes and gate revisions go in
 [impl-plan.md](impl-plan.md) instead.
 
+## 2026-11-30 - Relative pointer mode from the session, on KDE Plasma
+
+### Added
+- **The session says when an application has locked the pointer** ([07 §2.1](07-platforms.md)):
+  a plugin inside the compositor publishes the lock on the session bus, the helper announces
+  `pointer` and says the state on change, and the scanout display reports it as the intent
+  ([05 §8.2](05-host.md)). Until now the intent was never said on Linux, so a pointer locked and
+  still drawn left a guest moving it absolutely, which a locked pointer ignores.
+
+### Checked
+- **A stock client on Android against KDE Plasma 6.3 on Wayland**, a page locking the pointer
+  without hiding it: relative motion while locked, the guest's own pointer back once Escape let it
+  go; and with the pointer hidden as well, the plane's path as before.
+
+### Not run
+- A game, another compositor, and the helper restarted while the pointer is locked.
+
 ## 2026-11-30 - A host with no GPU: the software encoder and the processor's conversion
 
 ### Added

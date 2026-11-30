@@ -1660,7 +1660,7 @@ overlay is `hidden` ([§8.1](#81-three-states-never-conflated)):
 | Windows, an application's window (§7.4) | the show state, or a pointer whose picture is one value throughout | the show state: the window's picture never carries the pointer, so a guest draws one whenever the system shows one |
 | X11 | cursor visibility notifications from the fixes extension | not built |
 | compositor-mediated | the cursor mode reported alongside the stream | not built |
-| scanout | no direct source; the session's ([07 §2.1](07-platforms.md)) | plane presence, debounced ([§8.4](#84-deriving-hidden-from-plane-presence)) |
+| scanout | the session's ([07 §2.1](07-platforms.md)): on KDE Plasma, a lock on the pointer, read from the compositor by a plugin of ours (*2026-11-30*); elsewhere none | plane presence, debounced ([§8.4](#84-deriving-hidden-from-plane-presence)) |
 
 The scanout row is the problem case, because it is the one backend where the two states
 collapse and the false-positive rate is highest. It is flagged in

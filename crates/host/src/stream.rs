@@ -3285,7 +3285,9 @@ fn publish_pointer(
         height: drawn_height,
         checksum: seen.checksum,
         hidden: false,
-        relative: false,
+        // **The intent, where the session says it** -- an application took
+        // the pointer while it is still drawn -- and false where nothing does.
+        relative: desktop.relative(),
         suppressed: false,
     };
     let Some(state) = presence.observe(

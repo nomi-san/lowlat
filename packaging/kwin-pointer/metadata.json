@@ -1,0 +1,8 @@
+{
+    "KPlugin": {
+        "Id": "lowlatpointer",
+        "Name": "lowlat pointer lock",
+        "Description": "Tells the lowlat session helper whether an application has locked the pointer",
+        "EnabledByDefault": true
+    }
+}
