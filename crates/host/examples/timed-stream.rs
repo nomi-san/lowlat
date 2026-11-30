@@ -26,6 +26,7 @@ fn main() {
     let backend = match std::env::var("LOWLAT_BACKEND").as_deref() {
         Ok("vendor") => Some(Backend::Vendor),
         Ok("open") => Some(Backend::Open),
+        Ok("software") => Some(Backend::Software),
         _ => None,
     };
 

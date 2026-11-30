@@ -110,6 +110,7 @@ pub(super) fn build(
         None => match backend {
             Backend::Open => run_open(shared, arrivals, config.clone(), roster),
             Backend::Vendor => run_vendor(shared, arrivals, config.clone(), roster),
+            Backend::Software => run_software(shared, arrivals, config.clone(), roster),
         },
     }
 }
@@ -198,6 +199,7 @@ pub(super) fn chroma_census(config: &Config) -> Result<(), &'static str> {
     match config.backend {
         Some(Backend::Vendor) => vendor_census(ten_bit),
         Some(Backend::Open) => open_census(config, ten_bit),
+        Some(Backend::Software) => Err("the software encoder, which codes 4:2:0 only"),
         None => {
             // **The third interface codes no full chroma on any part measured
             // here**, so preferring it is a refusal and the preference is the
@@ -211,6 +213,7 @@ pub(super) fn chroma_census(config: &Config) -> Result<(), &'static str> {
             match followed(config).0 {
                 Backend::Vendor => vendor_census(ten_bit),
                 Backend::Open => open_census(config, ten_bit),
+                Backend::Software => Err("the software encoder, which codes 4:2:0 only"),
             }
         }
     }
@@ -629,6 +632,62 @@ fn run_open(
     )
 }
 
+/// The software encoder, fed by the generated picture.
+///
+/// **No display yet.** Capture hands its pictures over on the device, and a
+/// software encoder needs them in system memory, which no capture path here
+/// produces; until one does, this streams the generated picture alone.
+fn run_software(
+    shared: &Arc<Shared>,
+    arrivals: &mpsc::Receiver<Join>,
+    config: Config,
+    roster: &mut Roster,
+) -> Exit {
+    if config.display {
+        lowlat_common::log_error!(
+            "stream: the software encoder takes no display yet, only the generated picture"
+        );
+        return Exit::Failed(status::CAPTURE_UNAVAILABLE);
+    }
+    // **What it cannot code is refused, not coded as something else**, so the
+    // stream takes the preference off and comes back.
+    if config.ten_bit || config.chroma_444 {
+        lowlat_common::log_warn!("stream: the software encoder codes eight-bit 4:2:0 only");
+        return Exit::Failed(status::ENCODER_CAPABILITIES);
+    }
+    shared.publish_picture(config.width, config.height);
+    let config = Config {
+        fps: settle_pace(shared, shared.asked_fps(), 0),
+        ..config
+    };
+    let lavc = match lowlat_encode::software::Library::load(None) {
+        Ok(lavc) => lavc,
+        Err(refusal) => {
+            lowlat_common::log_error!("stream: the software encoder has no library, {refusal}");
+            return Exit::Failed(status::ENCODER_UNAVAILABLE);
+        }
+    };
+    let settings = lowlat_encode::software::Settings {
+        codec: match config.codec {
+            Codec::H264 => lowlat_encode::software::Codec::H264,
+            Codec::H265 => lowlat_encode::software::Codec::H265,
+        },
+        width: config.width,
+        height: config.height,
+        fps: config.fps,
+        bitrate_bps: start_bps(&config),
+        quality: config.quality,
+    };
+    let mut encoder = match lowlat_encode::software::Encoder::open(&lavc, &settings) {
+        Ok(encoder) => encoder,
+        Err(error) => {
+            lowlat_common::log_error!("stream: the software encoder would not open, {error}");
+            return Exit::Failed(status::ENCODER_CAPABILITIES);
+        }
+    };
+    encode_loop(shared, arrivals, config, roster, &mut encoder, None, None)
+}
+
 fn run_vendor(
     shared: &Arc<Shared>,
     arrivals: &mpsc::Receiver<Join>,
@@ -805,6 +864,18 @@ impl FromDevice for lowlat_encode::vaapi::Encoder<'_> {
             return false;
         };
         self.submit_registered(*surface, force_keyframe).is_ok()
+    }
+}
+
+/// **Nothing is on a device for it to take**: its frames come in system
+/// memory, through the trait.
+impl FromDevice for lowlat_encode::software::Encoder<'_> {
+    fn submit_from_device(
+        &mut self,
+        _registration: &crate::display::Registration,
+        _force_keyframe: bool,
+    ) -> bool {
+        false
     }
 }
 

@@ -1296,6 +1296,9 @@ pub enum Backend {
     Open,
     /// The vendor's encoder, through its own runtime.
     Vendor,
+    /// The processor, through the machine's own libavcodec: the encoder of
+    /// a machine with no hardware path.
+    Software,
 }
 
 /// How the stream is configured. Fixed for its lifetime.

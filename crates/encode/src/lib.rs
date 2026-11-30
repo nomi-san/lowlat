@@ -25,6 +25,8 @@ pub(crate) use lowlat_drivers::ffi;
 pub mod h264;
 pub mod h265;
 pub mod nvenc;
+/// The processor's encoder, through the machine's own libavcodec.
+pub mod software;
 /// The generator's frames written into a texture of the encoder's device
 /// (Windows).
 #[cfg(windows)]
