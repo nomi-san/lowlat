@@ -3,7 +3,29 @@
 Newest first. One entry per phase; approach changes and gate revisions go in
 [impl-plan.md](impl-plan.md) instead.
 
-## 2026-11-30 - Relative pointer mode from the session, on KDE Plasma
+## 2026-12-01 - A host with no GPU leaves the processor to the application
+
+### Changed
+- **The processor's conversion skips what did not change** ([07 §2.3](07-platforms.md)): a
+  stripe of sixteen rows that reads as it did when the picture was last converted is kept, and
+  the digest is of the source. 1080p in ordinary memory: 3.2 ms a picture changed, 1.1 unchanged.
+- **An encoder on the processor refines a picture once it has held still for 100 ms**, not
+  between the frames of something moving, and **slices across half the cores** rather than
+  `auto`, which is one and a half threads a core.
+
+### Fixed
+- **The handles every framebuffer read was given are closed** when its description goes. The
+  kernel answers each read with new handles, and none was ever closed: an hour of capture
+  attributed 93 GB of buffers to the host, the compositor's few buffers counted once per handle,
+  and kept alive any buffer the compositor let go of. Every capture path read this way.
+
+### Checked
+- **Handles closed**: the host's attributed buffer memory read 0 throughout 80 s of streaming,
+  where it had grown to 93 GB.
+- **A game drawing in software on four cores, streamed while the camera turns**: the stream
+  went from 60 pictures a second to the game's own 27, and the host from half a core to a
+  quarter. In one run of the game, the same view: 25-28 frames a second streaming, 28-30 with
+  the host stopped.
 
 ### Added
 - **The session says when an application has locked the pointer** ([07 §2.1](07-platforms.md)):

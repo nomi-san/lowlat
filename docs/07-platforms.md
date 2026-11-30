@@ -129,6 +129,13 @@ the same reference. **Only linear layouts are read**; a tiled buffer read row by
 scrambled picture that converts and encodes without complaint, so anything else is refused when
 the display opens. Rows are converted in bands, one per core, while the encoder is idle.
 
+*Added 2026-12-01.* **A stripe of sixteen rows that reads as it did is not converted again**:
+each picture keeps the source rows it came from, and its digest is of the source, so a still
+screen costs the read and a comparison, and a game drawing at half the capture rate converts
+every other picture. **The encoder there refines a picture only once it has stayed unchanged
+for a tenth of a second**, and takes half the cores: between the frames of a game every capture
+was refined, which coded twice the pictures the game drew on the cores it draws on.
+
 Measured on four cores, a compositor drawing in software and scanning out linear `XRGB8888`:
 
 | picture | conversion | encode | the host's share of the processor |
