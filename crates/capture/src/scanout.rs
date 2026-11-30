@@ -141,6 +141,49 @@ pub struct Framebuffer {
     pub modifier: Option<DrmModifier>,
     /// Occupied entries are contiguous from zero.
     pub buffers: [Option<Buffer>; 4],
+    /// What keeps the buffers' handles open, shared by every copy of this
+    /// description and closed with the last of them.
+    _handles: Option<std::sync::Arc<Handles>>,
+}
+
+/// The handles one read of a framebuffer was given, closed when dropped.
+///
+/// **Every read makes new ones, and each holds its buffer.** The kernel
+/// answers a framebuffer query with a fresh handle per buffer on every call,
+/// never the one it gave last time, and a handle keeps the buffer alive until
+/// it is closed or the device is. Read sixty times a second and never closed,
+/// they piled up for as long as the host ran: measured at 93 GB of buffers
+/// attributed to the host after an hour, the same few compositor buffers
+/// counted once per handle, and any buffer the compositor let go of kept.
+///
+/// **On a duplicate of the device's descriptor**, which shares its handles,
+/// so a description can outlive the borrow it was read through.
+struct Handles {
+    card: OwnedFd,
+    raw: [u32; 4],
+}
+
+impl Drop for Handles {
+    fn drop(&mut self) {
+        for handle in distinct_handles(&self.raw) {
+            let _ = drm_ffi::gem::close(self.card.as_fd(), handle);
+        }
+    }
+}
+
+impl core::fmt::Debug for Handles {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Handles").field("raw", &self.raw).finish()
+    }
+}
+
+/// The handles to close, each once: planes that share one allocation share
+/// its handle, and an empty slot is zero.
+fn distinct_handles(raw: &[u32; 4]) -> impl Iterator<Item = u32> + '_ {
+    raw.iter()
+        .enumerate()
+        .filter(|&(at, &handle)| handle != 0 && !raw[..at].contains(&handle))
+        .map(|(_, &handle)| handle)
 }
 
 impl Framebuffer {
@@ -690,6 +733,18 @@ impl Card {
         // `Fourcc`). The fields are the same ones the wrapper would have read.
         let info = drm_ffi::mode::get_framebuffer2(self.as_fd(), u32::from(handle))
             .map_err(|error| device_error(&error))?;
+        let handles = match self.as_fd().try_clone_to_owned() {
+            Ok(card) => Handles {
+                card,
+                raw: info.handles,
+            },
+            Err(error) => {
+                for raw in distinct_handles(&info.handles) {
+                    let _ = drm_ffi::gem::close(self.as_fd(), raw);
+                }
+                return Err(device_error(&error));
+            }
+        };
 
         let buffers = core::array::from_fn(|at| {
             core::num::NonZeroU32::new(info.handles[at]).map(|raw| Buffer {
@@ -708,6 +763,7 @@ impl Card {
             format: Fourcc(info.pixel_format),
             modifier,
             buffers,
+            _handles: Some(std::sync::Arc::new(handles)),
         })
     }
 
@@ -993,8 +1049,20 @@ mod tests {
             format: Fourcc::ABGR2101010,
             modifier: Some(DrmModifier::Linear),
             buffers: [None, None, None, None],
+            _handles: None,
         };
         assert_eq!(fb.planes().count(), 0);
+    }
+
+    /// Each handle a read was given is closed once: a handle shared by planes
+    /// of one allocation once, and an empty slot not at all.
+    #[test]
+    fn handles_close_once_each() {
+        let closed = |raw: [u32; 4]| distinct_handles(&raw).collect::<Vec<_>>();
+        assert_eq!(closed([7, 0, 0, 0]), [7]);
+        assert_eq!(closed([7, 7, 7, 0]), [7]);
+        assert_eq!(closed([7, 8, 7, 9]), [7, 8, 9]);
+        assert!(closed([0; 4]).is_empty());
     }
 
     /// The code is the kernel's, built the way its header builds it, and it
