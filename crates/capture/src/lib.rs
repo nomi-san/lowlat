@@ -43,6 +43,9 @@ mod reference;
 #[cfg(target_os = "linux")]
 pub mod scanout;
 pub mod synthetic;
+/// The conversion on the processor, for a display with no compute interface.
+#[cfg(target_os = "linux")]
+pub mod system;
 #[cfg(target_os = "linux")]
 pub mod vulkan;
 #[cfg(target_os = "linux")]

@@ -46,6 +46,14 @@ pub const VERSION_VARIABLE: &str = "LOWLAT_FFMPEG_VERSION";
 pub const EAGAIN: c_int = -(libc::EAGAIN);
 /// `AV_NOPTS_VALUE`, what a fresh packet's timestamps read.
 pub const NOPTS: i64 = i64::MIN;
+/// `AV_PKT_FLAG_KEY`: the packet holds a picture decodable on its own.
+pub const PKT_FLAG_KEY: c_int = 1;
+/// `AV_PICTURE_TYPE_I`, asked of an encoder for a picture coded on its own.
+pub const PICTURE_TYPE_I: c_int = 1;
+/// `AV_PICTURE_TYPE_NONE`, the encoder's own choice.
+pub const PICTURE_TYPE_NONE: c_int = 0;
+/// `AV_DICT_IGNORE_SUFFIX`, which makes an empty key match every entry.
+pub const DICT_IGNORE_SUFFIX: c_int = 2;
 
 /// Opaque to us: only ever a pointer.
 #[derive(Debug)]
@@ -56,6 +64,14 @@ pub enum AVCodecContext {}
 pub enum AVDictionary {}
 #[derive(Debug)]
 pub enum AVBufferRef {}
+
+/// One entry of a dictionary, the same on every major accepted.
+#[repr(C)]
+#[derive(Debug)]
+pub struct DictEntry {
+    pub key: *mut c_char,
+    pub value: *mut c_char,
+}
 
 /// The leading fields of a decoded frame, the same on every major accepted.
 /// Only ever read through a pointer the library handed out; the rest of the
@@ -81,6 +97,19 @@ pub struct Packet {
     pub dts: i64,
     pub data: *mut u8,
     pub size: c_int,
+    pub stream_index: c_int,
+    pub flags: c_int,
+}
+
+/// Where the two frame fields an encoder is handed past the leading ones
+/// sit, in bytes from the frame's start: resolved at load, because one of
+/// the fields before them is gone in later majors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameFields {
+    /// `pict_type`, the picture type an encoder is asked for.
+    pub pict_type: usize,
+    /// `pts`, the picture's presentation time.
+    pub pts: usize,
 }
 
 pub type FrameAlloc = unsafe extern "C" fn() -> *mut Frame;
@@ -110,6 +139,20 @@ pub type Open =
     unsafe extern "C" fn(*mut AVCodecContext, *const AVCodec, *mut *mut AVDictionary) -> c_int;
 pub type SendPacket = unsafe extern "C" fn(*mut AVCodecContext, *const Packet) -> c_int;
 pub type ReceiveFrame = unsafe extern "C" fn(*mut AVCodecContext, *mut Frame) -> c_int;
+pub type FindEncoderByName = unsafe extern "C" fn(*const c_char) -> *const AVCodec;
+pub type SendFrame = unsafe extern "C" fn(*mut AVCodecContext, *const Frame) -> c_int;
+pub type ReceivePacket = unsafe extern "C" fn(*mut AVCodecContext, *mut Packet) -> c_int;
+/// Buffers for a frame whose size and format are set, aligned as asked.
+pub type FrameGetBuffer = unsafe extern "C" fn(*mut Frame, c_int) -> c_int;
+/// The frame's buffers made its own, copied only if another still holds them.
+pub type FrameMakeWritable = unsafe extern "C" fn(*mut Frame) -> c_int;
+pub type OptSetInt = unsafe extern "C" fn(*mut c_void, *const c_char, i64, c_int) -> c_int;
+pub type DictGet = unsafe extern "C" fn(
+    *const AVDictionary,
+    *const c_char,
+    *const DictEntry,
+    c_int,
+) -> *mut DictEntry;
 type Version = unsafe extern "C" fn() -> c_uint;
 type Licence = unsafe extern "C" fn() -> *const c_char;
 
@@ -202,6 +245,16 @@ pub struct Lavc {
     pub open: Open,
     pub send_packet: SendPacket,
     pub receive_frame: ReceiveFrame,
+    pub find_encoder_by_name: FindEncoderByName,
+    pub send_frame: SendFrame,
+    pub receive_packet: ReceivePacket,
+    pub frame_get_buffer: FrameGetBuffer,
+    pub frame_make_writable: FrameMakeWritable,
+    pub opt_set_int: OptSetInt,
+    pub dict_get: DictGet,
+    /// Where an encoder's frame fields sit, or nothing when this library's
+    /// frames match neither layout known, which leaves it decoding only.
+    pub frame_fields: Option<FrameFields>,
     pub formats: Formats,
     /// The full range's number, which a codec context's `color_range`
     /// option reads once the stream's parameter set says its samples span
@@ -500,6 +553,14 @@ impl Lavc {
             open: symbol!(codec, c"avcodec_open2"),
             send_packet: symbol!(codec, c"avcodec_send_packet"),
             receive_frame: symbol!(codec, c"avcodec_receive_frame"),
+            find_encoder_by_name: symbol!(codec, c"avcodec_find_encoder_by_name"),
+            send_frame: symbol!(codec, c"avcodec_send_frame"),
+            receive_packet: symbol!(codec, c"avcodec_receive_packet"),
+            frame_get_buffer: symbol!(util, c"av_frame_get_buffer"),
+            frame_make_writable: symbol!(util, c"av_frame_make_writable"),
+            opt_set_int: symbol!(util, c"av_opt_set_int"),
+            dict_get: symbol!(util, c"av_dict_get"),
+            frame_fields: None,
             // SAFETY: a name lookup on a static table; unknown names answer -1.
             formats: unsafe {
                 Formats {
@@ -529,6 +590,7 @@ impl Lavc {
         if !loaded.layout_holds() {
             return Err((Refusal::Layout, loaded._avutil, loaded._avcodec));
         }
+        loaded.frame_fields = loaded.frame_fields_of();
         // **A codec is decoded only if its decoder opens**, not if its name
         // is known: a build may carry a decoder it refuses to open without
         // a device behind it, and the listing must say what a session will
@@ -592,6 +654,55 @@ impl Lavc {
             let packet_ok = sized && size == 16 && !data.is_null() && pts == NOPTS;
             (self.packet_free)(&raw mut packet);
             frame_ok && packet_ok
+        }
+    }
+
+    /// Where `pict_type` and `pts` sit in this library's frames.
+    ///
+    /// **Read off a fresh frame rather than assumed.** Up to some major a
+    /// `key_frame` flag comes first, and later majors drop it; a fresh frame then reads the picture type as none, the
+    /// aspect ratio as zero over one and no timestamp, and only one of the
+    /// two layouts reads all of that.
+    fn frame_fields_of(&self) -> Option<FrameFields> {
+        let after = core::mem::size_of::<Frame>();
+        let align = |offset: usize| offset.next_multiple_of(8);
+        // SAFETY: allocated and freed through the library's own pair of entry
+        // points; every offset read lies within the leading fields every
+        // major accepted lays out, which run well past these.
+        unsafe {
+            let mut frame = (self.frame_alloc)();
+            if frame.is_null() {
+                return None;
+            }
+            let base = frame.cast::<u8>();
+            let int = |offset: usize| base.add(offset).cast::<c_int>().read_unaligned();
+            let long = |offset: usize| base.add(offset).cast::<i64>().read_unaligned();
+            // The flag reads one where older majors set it on a fresh frame
+            // and zero where later ones keep it only for compatibility.
+            let found = if matches!(int(after), 0 | 1)
+                && int(after + 4) == 0
+                && int(after + 8) == 0
+                && int(after + 12) == 1
+                && long(align(after + 16)) == NOPTS
+            {
+                Some(FrameFields {
+                    pict_type: after + 4,
+                    pts: align(after + 16),
+                })
+            } else if int(after) == 0
+                && int(after + 4) == 0
+                && int(after + 8) == 1
+                && long(align(after + 12)) == NOPTS
+            {
+                Some(FrameFields {
+                    pict_type: after,
+                    pts: align(after + 12),
+                })
+            } else {
+                None
+            };
+            (self.frame_free)(&raw mut frame);
+            found
         }
     }
 

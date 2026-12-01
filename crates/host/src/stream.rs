@@ -225,6 +225,18 @@ const SETTLED_MS: f64 = 200.0;
 /// stop costing the path something.
 const REFINE_CAP_MS: f64 = 3000.0;
 
+/// How long a picture stays unchanged before an encoder on the processor
+/// refines it.
+///
+/// **Between the frames of something moving there is nothing to refine.** A
+/// game drawing at thirty under a capture at sixty leaves every other capture
+/// unchanged, and refining each of those coded twice the pictures the game
+/// drew -- on the cores the game draws on. Measured with a game on four
+/// cores: half a core spent on the stream, and the game down from 39 frames a
+/// second to 31. A tenth of a second is three frames at thirty, longer than
+/// any pause in motion and short against the settle that follows.
+const REFINE_HOLD_MS: f64 = 100.0;
+
 /// The share of a picture's part of the rate under which a picture counts as
 /// small: the encoder spending under a quarter of what it may.
 ///
@@ -283,17 +295,25 @@ impl Settle {
 ///
 /// **Extracted so the decision can be tested without a display**, which is
 /// the only source that reports a picture unchanged.
-fn refining(settle: &mut Option<Settle>, changed: bool, now_ms: f64) -> bool {
+///
+/// `hold_ms` is how long a picture has to stay unchanged before refining
+/// starts ([`REFINE_HOLD_MS`]); the quiet is counted from where it ends.
+fn refining(settle: &mut Option<Settle>, changed: bool, now_ms: f64, hold_ms: f64) -> bool {
     if changed {
         *settle = Some(Settle::new(now_ms));
         return false;
     }
-    let Some(running) = *settle else {
+    let Some(running) = settle.as_mut() else {
         return false;
     };
+    if now_ms - running.began_ms < hold_ms {
+        running.loud_ms = now_ms;
+        return false;
+    }
     if !running.settled(now_ms) {
         return true;
     }
+    let running = *running;
     lowlat_common::log_debug!(
         "stream: settled {:.0} ms after the change, {:.1} KB coded since",
         now_ms - running.began_ms,
@@ -1296,6 +1316,9 @@ pub enum Backend {
     Open,
     /// The vendor's encoder, through its own runtime.
     Vendor,
+    /// The processor, through the machine's own libavcodec: the encoder of
+    /// a machine with no hardware path.
+    Software,
 }
 
 /// How the stream is configured. Fixed for its lifetime.
@@ -3282,7 +3305,9 @@ fn publish_pointer(
         height: drawn_height,
         checksum: seen.checksum,
         hidden: false,
-        relative: false,
+        // **The intent, where the session says it** -- an application took
+        // the pointer while it is still drawn -- and false where nothing does.
+        relative: desktop.relative(),
         suppressed: false,
     };
     let Some(state) = presence.observe(
@@ -4125,6 +4150,11 @@ fn encode_loop<E: Encoder + FromDevice>(
     // measures from. Starts long ago, so the first frame is never suppressed.
     let mut forced_ms = f64::MIN;
     let mut settle: Option<Settle> = None;
+    let refine_hold_ms = if encoder.codes_on_processor() {
+        REFINE_HOLD_MS
+    } else {
+        0.0
+    };
     let mut suppressed = 0u32;
     let mut refined = 0u32;
     let mut refreshes = Refreshes::default();
@@ -4784,7 +4814,7 @@ fn encode_loop<E: Encoder + FromDevice>(
             // where the blur is -- just after the motion that drew the picture
             // -- and a desk nobody is touching stops costing anything once the
             // encoder has nothing left to spend on it ([`SETTLED_MS`]).
-            let refining = refining(&mut settle, changed, now_ms);
+            let refining = refining(&mut settle, changed, now_ms, refine_hold_ms);
             let send = must_send(
                 live.full_fps,
                 changed,
@@ -8756,6 +8786,40 @@ mod tests {
         );
     }
 
+    /// **Under a hold, a picture changing every other pass is never refined**,
+    /// and one that stops changing is refined once the hold has passed, for
+    /// the whole window after it.
+    #[test]
+    fn a_hold_skips_refining_between_frames_of_motion() {
+        let step = 1000.0 / 60.0;
+        let mut settle = None;
+        let mut now = 0.0;
+        for pass in 0..60 {
+            now += step;
+            let changed = pass % 2 == 0;
+            assert!(
+                !refining(&mut settle, changed, now, REFINE_HOLD_MS),
+                "refined between frames at {now:.0} ms"
+            );
+        }
+        // The last pass above was unchanged; the one before it changed.
+        let changed_at = now - step;
+        while now + step - changed_at < REFINE_HOLD_MS {
+            now += step;
+            assert!(!refining(&mut settle, false, now, REFINE_HOLD_MS));
+        }
+        now += step;
+        assert!(
+            refining(&mut settle, false, now, REFINE_HOLD_MS),
+            "not refined after the hold"
+        );
+        now += SETTLED_MS - 3.0 * step;
+        assert!(
+            refining(&mut settle, false, now, REFINE_HOLD_MS),
+            "the window was spent in the hold"
+        );
+    }
+
     /// **A settling picture is refined until the encoder goes quiet, counted
     /// once the change is paid for.** The figures are a page of text changing
     /// on a 2 Mbit/s path at 60: the change codes 46 KB, eleven pictures of the
@@ -8767,14 +8831,14 @@ mod tests {
         let step = 1000.0 / 60.0;
         let mut settle = None;
         assert!(
-            !refining(&mut settle, true, 0.0),
+            !refining(&mut settle, true, 0.0, 0.0),
             "the change itself is no refinement"
         );
         let pass = |settle: &mut Option<Settle>, now: f64, coded: usize| {
             if let Some(running) = settle.as_mut() {
                 running.took(coded, coded, now, rate, fps);
             }
-            refining(settle, false, now)
+            refining(settle, false, now, 0.0)
         };
         let mut now = 0.0;
         assert!(pass(&mut settle, now, 46_000), "the change was not refined");
@@ -8797,7 +8861,7 @@ mod tests {
 
         // **A picture that refines restarts the quiet.**
         let mut settle = None;
-        refining(&mut settle, true, 0.0);
+        refining(&mut settle, true, 0.0, 0.0);
         let mut now = 0.0;
         while now < 150.0 {
             now += step;
@@ -8818,7 +8882,7 @@ mod tests {
         // **And it ends at the bound** however much the encoder goes on
         // spending.
         let mut settle = None;
-        refining(&mut settle, true, 0.0);
+        refining(&mut settle, true, 0.0, 0.0);
         let mut now = 0.0;
         while now < REFINE_CAP_MS - step {
             now += step;

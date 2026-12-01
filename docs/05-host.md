@@ -519,7 +519,7 @@ Backends:
 | hardware, Intel on Windows | shipped (*2026-10-25*) | H.264 and HEVC, HEVC at ten bits and full chroma at both depths, all from the host's conversion; the current runtime alone; a variable rate, the buffer at six pictures of the session's ceiling and each picture bounded by the encoder's own largest-picture limit, moved with every live change; the runtime's remote-gaming tuning in both codecs; HEVC's predicted pictures the runtime's low-delay bidirectional slices; one picture in the engine at a time |
 | hardware, open stack | shipped | AMD and Intel parts, reached through the display interface; HEVC's predicted pictures as low-delay bidirectional slices where a device requires the second list (*2026-10-28*: Intel's low-power encoder, which otherwise hangs after the first picture on the integrated parts) |
 | hardware, Vulkan Video | explicit choice | H.264 and HEVC at either depth, half-resolution chroma only; conversion and encode on one interface, where the conversion may write the encoder's picture |
-| software | later | dynamically loaded, resolved by codec name; the path for machines without hardware encode, and the path continuous integration runs |
+| software | explicit choice (*2026-11-30*) | the machine's own libavcodec, loaded at runtime: `libx264`, then `libopenh264`; H.264 only, eight bits, half-resolution chroma, so a peer's HEVC, ten bits and full chroma are dropped as any refused preference is (§6); tuned for delay -- no B-pictures, one reference, no lookahead, slice threads, keyframes only when asked, a one-picture buffer moved live with the rate; fed the display's picture through the processor's conversion ([07 §2.3](07-platforms.md)) or the generated one; `libx264` needs a GPL build of the library, loaded only with the `gpl-libavcodec` feature |
 
 **Selection policy, settled 2026-08-25.** The default follows the display: the encoder for
 the device the captured output is on, which is the NVIDIA backend on that vendor's cards and
@@ -1660,7 +1660,7 @@ overlay is `hidden` ([§8.1](#81-three-states-never-conflated)):
 | Windows, an application's window (§7.4) | the show state, or a pointer whose picture is one value throughout | the show state: the window's picture never carries the pointer, so a guest draws one whenever the system shows one |
 | X11 | cursor visibility notifications from the fixes extension | not built |
 | compositor-mediated | the cursor mode reported alongside the stream | not built |
-| scanout | no direct source; the session's ([07 §2.1](07-platforms.md)) | plane presence, debounced ([§8.4](#84-deriving-hidden-from-plane-presence)) |
+| scanout | the session's ([07 §2.1](07-platforms.md)): on KDE Plasma, a lock on the pointer, read from the compositor by a plugin of ours (*2026-11-30*); elsewhere none | plane presence, debounced ([§8.4](#84-deriving-hidden-from-plane-presence)) |
 
 The scanout row is the problem case, because it is the one backend where the two states
 collapse and the false-positive rate is highest. It is flagged in

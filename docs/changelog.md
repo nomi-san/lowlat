@@ -3,6 +3,70 @@
 Newest first. One entry per phase; approach changes and gate revisions go in
 [impl-plan.md](impl-plan.md) instead.
 
+## 2026-12-01 - A host with no GPU leaves the processor to the application
+
+### Changed
+- **The processor's conversion skips what did not change** ([07 §2.3](07-platforms.md)): a
+  stripe of sixteen rows that reads as it did when the picture was last converted is kept, and
+  the digest is of the source. 1080p in ordinary memory: 3.2 ms a picture changed, 1.1 unchanged.
+- **An encoder on the processor refines a picture once it has held still for 100 ms**, not
+  between the frames of something moving, and **slices across half the cores** rather than
+  `auto`, which is one and a half threads a core.
+
+### Fixed
+- **The handles every framebuffer read was given are closed** when its description goes. The
+  kernel answers each read with new handles, and none was ever closed: an hour of capture
+  attributed 93 GB of buffers to the host, the compositor's few buffers counted once per handle,
+  and kept alive any buffer the compositor let go of. Every capture path read this way.
+
+### Checked
+- **Handles closed**: the host's attributed buffer memory read 0 throughout 80 s of streaming,
+  where it had grown to 93 GB.
+- **A game drawing in software on four cores, streamed while the camera turns**: the stream
+  went from 60 pictures a second to the game's own 27, and the host from half a core to a
+  quarter. In one run of the game, the same view: 25-28 frames a second streaming, 28-30 with
+  the host stopped.
+
+### Added
+- **The session says when an application has locked the pointer** ([07 §2.1](07-platforms.md)):
+  a plugin inside the compositor publishes the lock on the session bus, the helper announces
+  `pointer` and says the state on change, and the scanout display reports it as the intent
+  ([05 §8.2](05-host.md)). Until now the intent was never said on Linux, so a pointer locked and
+  still drawn left a guest moving it absolutely, which a locked pointer ignores.
+
+### Checked
+- **A stock client on Android against KDE Plasma 6.3 on Wayland**, a page locking the pointer
+  without hiding it: relative motion while locked, the guest's own pointer back once Escape let it
+  go; and with the pointer hidden as well, the plane's path as before.
+
+### Not run
+- A game, another compositor, and the helper restarted while the pointer is locked.
+
+## 2026-11-30 - A host with no GPU: the software encoder and the processor's conversion
+
+### Added
+- **The software encoder** ([05 §4](05-host.md)), chosen with `--encoder software`: the machine's
+  own libavcodec through the loader the client's decoder already uses, which now resolves the
+  encode entry points too and reads where a frame keeps its picture type and timestamp off a
+  fresh frame, since one major dropped the field before them. `libx264`, then `libopenh264`.
+  **HEVC is refused, not coded**: measured at 42 ms a picture at 1080p on four cores against
+  10.6 for H.264, so the stream drops it as any preference a device cannot meet.
+- **The processor's conversion** ([07 §2.3](07-platforms.md)): a linear scanout mapped and
+  converted on the processor, in bands on every core, as a fourth pipeline beside the two
+  interfaces and the ring; its picture reaches the software encoder through the display's
+  registration, as a hardware encoder's does.
+
+### Checked
+- **A stock client on Android against KDE Plasma on Wayland, KWin compositing in software**
+  (`KWIN_COMPOSE=Q`), no compute interface in use: the desktop streamed, pointer and buttons
+  reached it through the kernel, sound reached the guest, the session helper connected with its
+  four capabilities, and the host, its helper and the desktop came back unattended across a
+  restart. 1024x768 moving throughout: conversion 1.1 ms, encode 3.6 ms.
+
+### Not run
+- 1080p live (no display here goes that large; converted from memory in 3.0 ms), a virtual
+  machine's own display device, and a game taking the pointer.
+
 ## 2026-11-28 - A Windows peer's Alt Gr on a Linux host
 
 ### Fixed

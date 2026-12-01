@@ -271,7 +271,18 @@ fn take_place(peer: Peer, can: Can, stream: &UnixStream) {
 /// does not take its replacement's place away on the way out.
 fn leave_place(peer: Peer) {
     if let Ok(mut live) = HELPERS.lock() {
+        let held = live.len();
         live.retain(|held| held.pid != peer.pid);
+        // **A session that stops speaking has taken nothing.** A helper gone
+        // with the pointer reported taken would leave every guest in relative
+        // motion until another came; one replaced is not gone, and its
+        // successor says the state again.
+        #[cfg(target_os = "linux")]
+        if live.len() < held {
+            lowlat_host::display::set_pointer_taken(false);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = held;
     }
 }
 
@@ -901,6 +912,19 @@ pub(crate) fn layout(outputs: &[lowlat_host::capture::Output]) -> String {
         })
         .collect();
     serde_json::json!({ "layout": described }).to_string()
+}
+
+/// Say whether an application in this session has taken the pointer.
+pub(crate) fn pointer(taken: bool) -> String {
+    serde_json::json!({ "pointer": taken }).to_string()
+}
+
+/// Whether a frame is the session saying whether the pointer is taken.
+pub(crate) fn is_pointer(body: &[u8]) -> Option<bool> {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()?
+        .get("pointer")?
+        .as_bool()
 }
 
 /// Whether a frame is the service saying somebody is or is not watching.

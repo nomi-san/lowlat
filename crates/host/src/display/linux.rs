@@ -100,6 +100,27 @@ fn split(id: &str) -> (Option<&std::ffi::OsStr>, &str) {
 /// cycles more widely than expected cannot grow this without limit.
 const IMPORTS: usize = 8;
 
+/// How many times a read on the processor follows the display to a newer
+/// buffer before keeping what it has. Two is enough when a read is shorter
+/// than a frame; the bound stops a read slower than the compositor from
+/// chasing it forever.
+const READS: usize = 3;
+
+/// Whether the session says an application has taken the pointer.
+///
+/// **Process-wide, because the session is.** The helper speaks for the session
+/// in front of the display, whichever display is open, and a display rebuilt
+/// around a mode change is still showing the same application.
+static TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What the session says about the pointer: taken by an application, or not.
+///
+/// **Cleared by the caller when the session stops saying anything**, so a
+/// helper that went away does not leave every guest in relative motion.
+pub fn set_pointer_taken(taken: bool) {
+    TAKEN.store(taken, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// How many display nodes to look at. More than any machine here has, and the
 /// search stops at the first that is scanning out.
 const NODES: u32 = 8;
@@ -169,6 +190,9 @@ pub enum Registration {
     Open { surface: u32 },
     /// A slot of the encoder's own ring, which the conversion wrote directly.
     Vulkan { slot: usize },
+    /// A picture in system memory, which the processor's conversion wrote and
+    /// the processor's encoder reads.
+    System(lowlat_capture::system::Nv12),
 }
 
 impl core::fmt::Debug for Registration {
@@ -177,6 +201,7 @@ impl core::fmt::Debug for Registration {
             Self::Vendor { .. } => f.write_str("Vendor"),
             Self::Open { surface } => write!(f, "Open({surface})"),
             Self::Vulkan { slot } => write!(f, "Vulkan({slot})"),
+            Self::System(picture) => write!(f, "System({}x{})", picture.width, picture.height),
         }
     }
 }
@@ -248,6 +273,9 @@ pub enum Register<'a> {
         device: vulkan::Device,
         targets: Vec<lowlat_capture::convert::TargetRef>,
     },
+    /// The processor's encoder, which takes a picture in system memory: the
+    /// conversion runs on the processor too, and nothing is registered.
+    System,
 }
 
 impl core::fmt::Debug for Register<'_> {
@@ -256,6 +284,7 @@ impl core::fmt::Debug for Register<'_> {
             Self::Vendor(_) => f.write_str("Vendor"),
             Self::Open(_) => f.write_str("Open"),
             Self::VulkanRing { targets, .. } => write!(f, "VulkanRing({})", targets.len()),
+            Self::System => f.write_str("System"),
         }
     }
 }
@@ -272,6 +301,20 @@ enum Pipeline {
     /// The compute interface converting into an encoder's own ring.
     VulkanRing(Box<VulkanRing>),
     Gl(Box<Gl>),
+    /// The processor, for a display with no compute interface behind it.
+    System(Box<System>),
+}
+
+/// The processor's half: the buffers mapped rather than imported, and the
+/// pictures written in system memory.
+struct System {
+    imports: HashMap<u64, lowlat_capture::system::Mapped>,
+    targets: Vec<Registration>,
+    /// Two rows of the source, copied out of the mapping before they are read.
+    rows: Vec<u8>,
+    /// What the conversion that ran inside `submit` came to, handed out by
+    /// `collect`: this tier has no split either.
+    ready: Option<lowlat_capture::convert::Digest>,
 }
 
 /// The primary interface's half.
@@ -321,6 +364,7 @@ impl Pipeline {
             Self::Vulkan(vk) => vk.targets.len(),
             Self::VulkanRing(ring) => ring.targets.len(),
             Self::Gl(gl) => gl.targets.len(),
+            Self::System(system) => system.targets.len(),
         }
     }
 
@@ -330,6 +374,7 @@ impl Pipeline {
             Self::Vulkan(vk) => vk.imports.contains_key(&key),
             Self::VulkanRing(ring) => ring.imports.contains_key(&key),
             Self::Gl(gl) => gl.imports.contains_key(&key),
+            Self::System(system) => system.imports.contains_key(&key),
         }
     }
 
@@ -339,6 +384,7 @@ impl Pipeline {
             Self::Vulkan(vk) => vk.imports.len(),
             Self::VulkanRing(ring) => ring.imports.len(),
             Self::Gl(gl) => gl.imports.len(),
+            Self::System(system) => system.imports.len(),
         }
     }
 
@@ -375,6 +421,8 @@ impl Pipeline {
                 drop(fd);
                 gl.imports.insert(key, imported);
             }
+            // Mapped in `Display::ensure_import`, with the buffer's layout.
+            Self::System(_) => return Err(Error::NotTogether),
         }
         Ok(())
     }
@@ -397,6 +445,7 @@ impl Pipeline {
                     gl.device.release(imported);
                 }
             }
+            Self::System(system) => system.imports.clear(),
         }
     }
 
@@ -437,6 +486,14 @@ impl Pipeline {
                 gl.ready = Some(digest);
                 Ok(())
             }
+            Self::System(system) => {
+                let source = system.imports.get(&key).ok_or(Error::Register)?;
+                let Some(Registration::System(picture)) = system.targets.get_mut(slot) else {
+                    return Err(Error::Register);
+                };
+                system.ready = Some(picture.convert(source, &mut system.rows));
+                Ok(())
+            }
         }
     }
 
@@ -452,6 +509,7 @@ impl Pipeline {
             Self::Vulkan(vk) => vk.converter.collect(&vk.device).map_err(Error::Convert),
             Self::VulkanRing(ring) => ring.converter.collect(&ring.device).map_err(Error::Convert),
             Self::Gl(gl) => Ok(gl.ready.take()),
+            Self::System(system) => Ok(system.ready.take()),
         }
     }
 
@@ -500,6 +558,7 @@ impl Pipeline {
                 Ok(())
             }
             Self::Gl(_) => Ok(()),
+            Self::System(_) => Ok(()),
         }
     }
 
@@ -509,6 +568,7 @@ impl Pipeline {
             Self::Vulkan(vk) => vk.targets.get(slot).map(Slot::registration),
             Self::VulkanRing(ring) => ring.registrations.get(slot),
             Self::Gl(gl) => gl.targets.get(slot).map(|target| &target.registration),
+            Self::System(system) => system.targets.get(slot),
         }
     }
 
@@ -518,6 +578,7 @@ impl Pipeline {
             Self::Vulkan(vk) => vk.device.name(),
             Self::VulkanRing(ring) => format!("{} (ring)", ring.device.name()),
             Self::Gl(gl) => gl.device.name().to_string(),
+            Self::System(_) => "the processor".to_string(),
         }
     }
 
@@ -557,6 +618,10 @@ impl Pipeline {
                 for region in gl.regions.drain(..) {
                     card.release_linear(region);
                 }
+            }
+            Self::System(system) => {
+                system.imports.clear();
+                system.targets.clear();
             }
         }
     }
@@ -625,6 +690,11 @@ pub struct Display {
     /// this is the one the stream is converting anyway. Nothing before the
     /// first acquire, which skips the poke rather than inventing a source.
     last_key: Option<u64>,
+    /// The last acquire could not finish a read before the display moved on,
+    /// so its slot holds a half-drawn picture and is not presented.
+    torn: bool,
+    /// How many acquires were held for that reason, for the log.
+    torn_total: u64,
     /// The pointer plane, when the pipeline has one. **Found once**: a machine
     /// that draws its pointer in the picture rather than on a plane has none,
     /// and looking for it every frame would be a walk of the whole pipeline
@@ -732,6 +802,8 @@ impl Display {
                         }))
                     })
             }
+        } else if let Register::System = register {
+            Self::build_system(depth, colour, chroma_444, &layout.primary)
         } else {
             match backend {
                 Some(lowlat_capture::Backend::Vulkan) => {
@@ -804,6 +876,8 @@ impl Display {
             digest: None,
             flight_at: None,
             last_key: None,
+            torn: false,
+            torn_total: 0,
             resized: false,
             place: layout
                 .connector
@@ -852,7 +926,7 @@ impl Display {
                         }
                         // Routed before the backends are chosen; reaching it
                         // here is a construction error, not a pairing.
-                        Register::VulkanRing { .. } => Err(Error::NotTogether),
+                        Register::VulkanRing { .. } | Register::System => Err(Error::NotTogether),
                     }?;
                     Slot::Nv12(Target {
                         frame,
@@ -905,7 +979,9 @@ impl Display {
                 // The third interface codes no full chroma on any measured
                 // part, so the pairing is refused rather than silently built
                 // subsampled.
-                (true, Register::VulkanRing { .. }) => return Err(Error::NotTogether),
+                (true, Register::VulkanRing { .. } | Register::System) => {
+                    return Err(Error::NotTogether);
+                }
             };
             targets.push(slot);
         }
@@ -983,6 +1059,46 @@ impl Display {
             imports: HashMap::new(),
             targets,
             regions,
+            ready: None,
+        })))
+    }
+
+    /// The processor's tier: pictures in system memory, eight-bit 4:2:0.
+    ///
+    /// **What the display shows is checked here, not at the first frame.** A
+    /// tiled buffer or a format with no packing would otherwise be found only
+    /// once a guest was already waiting for a picture.
+    fn build_system(
+        depth: usize,
+        colour: lowlat_capture::convert::Depth,
+        chroma_444: bool,
+        primary: &scanout::Framebuffer,
+    ) -> Result<Pipeline, Error> {
+        if colour.ten_bit() || chroma_444 {
+            return Err(Error::NotTogether);
+        }
+        if !lowlat_capture::system::reads(primary.format, primary.modifier) {
+            lowlat_common::log_error!(
+                "display: the processor reads linear 8888 and 2101010 buffers, and this one is \
+                 {:?} modifier={:#x}",
+                primary.format,
+                primary.modifier.map_or(0, u64::from)
+            );
+            return Err(Error::Capture(scanout::Error::UnknownFormat(
+                primary.format.0,
+            )));
+        }
+        Ok(Pipeline::System(Box::new(System {
+            imports: HashMap::new(),
+            targets: (0..depth.max(1))
+                .map(|_| {
+                    Registration::System(lowlat_capture::system::Nv12::new(
+                        primary.width,
+                        primary.height,
+                    ))
+                })
+                .collect(),
+            rows: Vec::new(),
             ready: None,
         })))
     }
@@ -1301,13 +1417,42 @@ impl Display {
     /// alongside whether the picture changed.
     pub fn acquire(&mut self) -> Result<Time, Error> {
         let began = Time::now();
-        let fb = self.card.framebuffer_on(self.plane)?;
+        let slot = self.next % self.pipeline.depth().max(1);
+        self.next = self.next.wrapping_add(1);
+        let mut fb = self.card.framebuffer_on(self.plane)?;
+        // **A read on the processor races the compositor.** It takes
+        // milliseconds, and a compositor that flips in the meantime starts
+        // drawing its next picture into the buffer being read, so the bottom
+        // of the picture arrives half drawn. The buffer just flipped to is not
+        // drawn into before the following flip, so reading it instead is safe.
+        // A read that never finishes inside one flip is not presented: the
+        // previous picture is held, which shows as a dropped frame rather
+        // than as stripes of the background across the picture.
+        let mut whole = false;
+        for attempt in 1..=READS {
+            self.submit_from(&fb, slot)?;
+            if !matches!(self.pipeline, Pipeline::System(_))
+                || self.card.framebuffer_id_on(self.plane)? == Some(fb.id)
+            {
+                whole = true;
+                break;
+            }
+            if attempt < READS {
+                fb = self.card.framebuffer_on(self.plane)?;
+            }
+        }
+        self.torn = !whole && self.pipeline.depth() > 1;
+        self.flight_at = Some(began);
+        Ok(began)
+    }
 
+    /// Import one framebuffer and submit its conversion into one slot.
+    fn submit_from(&mut self, fb: &scanout::Framebuffer, slot: usize) -> Result<(), Error> {
         // **Nothing about the buffer announces a format change**: the size, the
         // stride and the plane count are identical across one, and only the
         // meaning of the bytes moves. So it is compared rather than noticed,
         // and every import built for the old meaning is dropped.
-        let shape = Shape::of(&fb);
+        let shape = Shape::of(fb);
         if shape != self.shape {
             lowlat_common::log_info!(
                 "display: the picture changed, {}x{} {:?} -> {}x{} {:?}",
@@ -1328,18 +1473,10 @@ impl Display {
             self.shape = shape;
         }
 
-        let key = self.ensure_import(&fb)?;
-
-        // The slot is chosen and the cursor advanced before anything is
-        // borrowed out of the targets, because the registration handed back
-        // borrows them until the caller is done with it.
-        let slot = self.next % self.pipeline.depth().max(1);
-        self.next = self.next.wrapping_add(1);
-
+        let key = self.ensure_import(fb)?;
         self.pipeline.submit(key, slot)?;
-        self.flight_at = Some(began);
         self.last_key = Some(key);
-        Ok(began)
+        Ok(())
     }
 
     /// Collect the conversion [`Display::acquire`] submitted, waiting for it.
@@ -1354,6 +1491,19 @@ impl Display {
             return Ok(None);
         };
         let at = self.flight_at.take().unwrap_or_else(Time::now);
+        if core::mem::take(&mut self.torn) {
+            // The slot before this one still holds the last whole picture,
+            // and it is the one presented until a read completes.
+            self.next = self.next.wrapping_sub(1);
+            self.torn_total += 1;
+            if self.torn_total % 100 == 1 {
+                lowlat_common::log_info!(
+                    "display: {} reads overtaken by the compositor, the last picture held",
+                    self.torn_total
+                );
+            }
+            return Ok(None);
+        }
 
         // **What was drawn, not which buffer it was drawn into.** The exported
         // identity says only that the buffer was not swapped, and this
@@ -1392,6 +1542,19 @@ impl Display {
         // unbounded map would be a leak.
         if self.pipeline.cached() >= IMPORTS {
             self.forget_imports();
+        }
+        // **The processor's tier maps rather than imports.**
+        if let Pipeline::System(system) = &mut self.pipeline {
+            let mapped = lowlat_capture::system::Mapped::new(
+                fd,
+                fb.width,
+                fb.height,
+                fb.format,
+                fb.modifier,
+                first,
+            )?;
+            system.imports.insert(key, mapped);
+            return Ok(key);
         }
         let planes: Vec<PlaneLayout> = fb
             .planes()
@@ -1445,11 +1608,11 @@ impl Display {
         }
     }
 
-    /// Whether something holds the pointer's motion: never said here, as
-    /// nothing below the session reports the intent (docs/05-host.md section
-    /// 8.2).
+    /// Whether something holds the pointer's motion: what the session said
+    /// last, since nothing below it reports the intent (docs/05-host.md
+    /// section 8.2, docs/07-platforms.md section 2.1).
     pub fn relative(&self) -> bool {
-        false
+        TAKEN.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Whether anything is still plugged into the device being captured.

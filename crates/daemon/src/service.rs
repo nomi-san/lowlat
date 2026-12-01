@@ -912,6 +912,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let backend = match flag("--encoder").as_deref() {
         Some("vendor" | "nvenc") => Some(lowlat_host::stream::Backend::Vendor),
         Some("open" | "vaapi") => Some(lowlat_host::stream::Backend::Open),
+        Some("software" | "cpu") => Some(lowlat_host::stream::Backend::Software),
         _ => None,
     };
     // **A name pins the interface; absent follows the device** -- the compute

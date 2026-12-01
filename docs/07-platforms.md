@@ -90,6 +90,19 @@ So the two signals are genuinely different states and neither substitutes for th
 Driving relative mode from the first would lock a guest's pointer because they shook the mouse,
 which is worse than not offering the feature. The helper is the only source of the second.
 
+*Added 2026-11-30:* **built for KDE Plasma.** The compositor knows whether the surface under the
+pointer holds a lock on it and offers no way to ask, so a plugin of ours runs inside it
+(`packaging/kwin-pointer`) and publishes the answer on the session bus -- `Locked` on
+`org.lowlat.Pointer` at `/LowlatPointer`, under the compositor's own name. The helper asks it
+twenty times a second, announces `pointer` when it answers at all, and says the state on change;
+the service takes it from the session in front of the display, and a helper that goes away takes
+the state with it. **A lock, not a confinement**: a confined pointer still moves absolutely inside
+its region. The plugin is built against the compositor that loads it, whose interface is its
+internal one, so an upgrade of the compositor is a rebuild. Measured with a stock client on
+Android and a page that locks the pointer without hiding it: the guest went to relative motion
+as the lock was taken and back to its own pointer as it was let go. A page that hides the pointer
+as well was already served by the plane ([05 §8.4](05-host.md)).
+
 ### §2.2 The virtual display path is the same code
 
 A kernel-provided virtual display presents as an ordinary display device, so **the scanout
@@ -102,6 +115,38 @@ gives exact pointer state rather than an inferred one.
 It is also the safest to bring up first, for a reason that has nothing to do with design: a
 software virtual display driver has no vendor-specific buffer export behavior, so it sidesteps
 §3 entirely.
+
+### §2.3 A display with no compute interface: the processor's conversion
+
+*Added 2026-11-30.* **A machine with no GPU still scans out**: a virtual machine's display
+device, or a compositor drawing in software, presents a linear buffer through the same display
+device, and the capture reads it as it reads any other. What it lacks is the conversion tier
+(§3 of [09](09-compatibility.md)), so under the software encoder -- and only there, since that is
+the one encoder that takes a picture in system memory ([05 §4](05-host.md)) -- the buffer is
+mapped through its exported descriptor and converted on the processor: BT.709, limited range,
+chroma from each 2x2 block's average, the transform the shaders implement and checked against
+the same reference. **Only linear layouts are read**; a tiled buffer read row by row is a
+scrambled picture that converts and encodes without complaint, so anything else is refused when
+the display opens. Rows are converted in bands, one per core, while the encoder is idle.
+
+*Added 2026-12-01.* **A stripe of sixteen rows that reads as it did is not converted again**:
+each picture keeps the source rows it came from, and its digest is of the source, so a still
+screen costs the read and a comparison, and a game drawing at half the capture rate converts
+every other picture. **The encoder there refines a picture only once it has stayed unchanged
+for a tenth of a second**, and takes half the cores: between the frames of a game every capture
+was refined, which coded twice the pictures the game drew on the cores it draws on.
+
+Measured on four cores, a compositor drawing in software and scanning out linear `XRGB8888`:
+
+| picture | conversion | encode | the host's share of the processor |
+|---|---|---|---|
+| 1024x768, moving throughout | 1.1 ms | 3.6 ms | about a quarter of one core |
+| 1920x1080, converted from memory | 3.0 ms | 10.6 ms (the generated picture) | not run live: no display here goes that large |
+
+**A buffer the device does not map through its export is refused**: measured on one vendor's
+console framebuffer, carved out of memory the device reserved. A virtual display whose device
+cannot export its buffers at all is not reached either; which virtual devices export them is not
+measured.
 
 ## §3 The open question, and what closes it
 

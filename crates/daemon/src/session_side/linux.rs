@@ -46,12 +46,19 @@ pub(crate) fn session() -> ! {
     // **Whether the session takes mode requests is a property of the
     // compositor**, asked once here and announced, so a desktop without the
     // mechanism refuses a request at the service rather than here.
+    // **Whether an application took the pointer is the desktop's to say**,
+    // through its own extension where it has one (docs/07-platforms.md
+    // section 2.1); without one this session reports nothing, which is the
+    // pointer never taken.
+    let lock = dbus::Lock::connect()
+        .inspect_err(|error| lowlat_common::log_info!("session: no pointer lock to read, {error}"))
+        .ok();
     let can = channel::Can {
+        pointer: lock.is_some(),
         idle: screen.is_some(),
         clipboard: clip.is_some(),
         layout: watching.is_some(),
         mode: lowlat_host::capture::mode::offered(),
-        ..channel::Can::default()
     };
     // **A thread of its own, because owning a clipboard is a wait.** The
     // desktop says when its selection changed and nothing says when it will,
@@ -69,6 +76,18 @@ pub(crate) fn session() -> ! {
             .is_err()
         {
             lowlat_common::log_warn!("session: no thread for the layout");
+        }
+    }
+    let taken = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if let Some(lock) = lock {
+        let writer = std::sync::Arc::clone(&writer);
+        let taken = std::sync::Arc::clone(&taken);
+        if std::thread::Builder::new()
+            .name("lowlat-pointer".to_string())
+            .spawn(move || watch_pointer(lock, &writer, &taken))
+            .is_err()
+        {
+            lowlat_common::log_warn!("session: no thread for the pointer");
         }
     }
     if let Some(clip) = clip {
@@ -106,6 +125,16 @@ pub(crate) fn session() -> ! {
                 {
                     lowlat_common::log_warn!(
                         "session: the service did not take the layout, {error}"
+                    );
+                }
+                // The pointer likewise, and only when taken: free is what
+                // a service assumes of a session that has said nothing.
+                if taken.load(std::sync::atomic::Ordering::Relaxed)
+                    && let Err(error) =
+                        channel::send(&mut stream, channel::pointer(true).as_bytes())
+                {
+                    lowlat_common::log_warn!(
+                        "session: the service did not take the pointer, {error}"
                     );
                 }
                 let mut body = Vec::new();
@@ -357,6 +386,34 @@ fn situate(
 /// **The first one is sent unasked.** A service that opened its display before
 /// a helper connected read the layout once for itself; saying it again costs a
 /// frame and covers the case where it read nothing at all.
+/// How often the desktop is asked whether the pointer is taken.
+const POINTER_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Ask the desktop whether an application has locked the pointer, and tell
+/// the service when the answer changes.
+///
+/// **Said on change, and kept for the next connection**, as the layout is.
+/// A read that fails is the desktop's extension gone -- the compositor
+/// restarted without it -- and is the pointer free.
+fn watch_pointer(mut lock: dbus::Lock, writer: &Writer, taken: &std::sync::atomic::AtomicBool) {
+    let mut said = false;
+    loop {
+        let now = lock.locked().unwrap_or(false);
+        if now != said {
+            said = now;
+            taken.store(now, std::sync::atomic::Ordering::Relaxed);
+            let body = channel::pointer(now);
+            if let Ok(mut writer) = writer.lock()
+                && let Some(stream) = writer.as_mut()
+                && let Err(error) = channel::send(stream, body.as_bytes())
+            {
+                lowlat_common::log_warn!("session: the service did not take the pointer, {error}");
+            }
+        }
+        std::thread::sleep(POINTER_POLL);
+    }
+}
+
 fn watch_layout(
     mut watch: lowlat_host::capture::Watch,
     first: Vec<lowlat_host::capture::Output>,
@@ -625,6 +682,17 @@ impl Side {
         for (uid, said) in channel::take_said() {
             if let Some(text) = channel::is_clipboard(&said) {
                 app::clipboard_to_guests(seam, settings, text.as_bytes(), false);
+            }
+            if let Some(taken) = channel::is_pointer(&said) {
+                // **Only the session in front of the display speaks for its
+                // pointer**, for the reason its layout is kept apart below.
+                if seat::active_uid().is_none_or(|active| active == uid) {
+                    lowlat_common::log_info!(
+                        "lowlatd: the session says the pointer is {}",
+                        if taken { "taken" } else { "free" }
+                    );
+                    lowlat_host::display::set_pointer_taken(taken);
+                }
             }
             if let Some(outputs) = channel::is_layout(&said) {
                 // **Kept, and applied only if that session owns the display.**

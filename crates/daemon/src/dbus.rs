@@ -38,6 +38,13 @@ const CLIP_OBJECT: &str = "/klipper";
 /// bus answers with a refusal rather than with a hint.
 const CLIP_FACE: &str = "org.kde.klipper.klipper";
 
+/// Where the desktop's own extension says whether the pointer is locked:
+/// the compositor's name, the object the lowlat plugin registers on it, and
+/// its interface (packaging/kwin-pointer).
+const LOCK: &str = "org.kde.KWin";
+const LOCK_OBJECT: &str = "/LowlatPointer";
+const LOCK_FACE: &str = "org.lowlat.Pointer";
+
 /// A reply that is not this size is not one this reads.
 const HEADER: usize = 16;
 
@@ -157,6 +164,48 @@ impl Screen {
                 _ => Err(format!("{member} refused")),
             };
         }
+    }
+}
+
+/// Whether an application has locked the pointer, as the compositor's
+/// extension for it says.
+///
+/// **Its own connection**, because it is asked from its own thread on a
+/// cadence and the lease's connection is the lease.
+#[derive(Debug)]
+pub(crate) struct Lock {
+    screen: Screen,
+}
+
+impl Lock {
+    /// Open the session bus and ask once, so a desktop without the extension
+    /// is found out here rather than reported as never locked.
+    pub(crate) fn connect() -> Result<Self, String> {
+        let mut lock = Self {
+            screen: Screen::connect()?,
+        };
+        lock.locked()?;
+        Ok(lock)
+    }
+
+    /// Whether the pointer is locked now.
+    pub(crate) fn locked(&mut self) -> Result<bool, String> {
+        let mut body = Vec::new();
+        put_string(&mut body, LOCK_FACE);
+        put_string(&mut body, "Locked");
+        let reply = self.screen.call(
+            LOCK,
+            LOCK_OBJECT,
+            "org.freedesktop.DBus.Properties",
+            "Get",
+            &[("ss", body)],
+        )?;
+        // A variant: its signature, one byte of length then `b` and its
+        // terminator, padded to four, then the boolean as a word.
+        if reply.get(..3) != Some(&[1, b'b', 0][..]) {
+            return Err("the answer is not a boolean".to_string());
+        }
+        Ok(le32(&reply, 4) != 0)
     }
 }
 

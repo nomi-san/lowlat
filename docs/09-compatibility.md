@@ -391,6 +391,13 @@ monitor was read then, and holds now for the host's own display alone.
 
 ## §9 What a software encoder would and would not fix
 
+*Amended 2026-11-30:* **built after all, for the case this section calls narrow** -- a machine
+with no GPU at all, which is the whole of a rented virtual server. Capture there is the scanout
+of a compositor drawing in software, the conversion runs on the processor
+([07 §2.3](07-platforms.md)), and the encoder is the machine's own libavcodec
+([05 §4](05-host.md)). The licence point below stands: `libx264` is loaded only by a build that
+takes the GPL's terms for it. The rest of this section is as written.
+
 **It would not widen this matrix much**, which is why it is not the next thing built.
 
 A machine with a display and a driver good enough to capture and convert almost always has a

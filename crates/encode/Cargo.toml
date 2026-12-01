@@ -8,6 +8,11 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+# Loads a GPL build of libavcodec too, which is the build that carries
+# libx264 and libx265 for the software encoder.
+gpl-libavcodec = ["lowlat-drivers/gpl-libavcodec"]
+
 [dependencies]
 lowlat-common.workspace = true
 # The device interfaces, resolved at runtime and shared with the decoders.

@@ -110,6 +110,7 @@ pub(super) fn build(
         None => match backend {
             Backend::Open => run_open(shared, arrivals, config.clone(), roster),
             Backend::Vendor => run_vendor(shared, arrivals, config.clone(), roster),
+            Backend::Software => run_software(shared, arrivals, config.clone(), roster),
         },
     }
 }
@@ -198,6 +199,7 @@ pub(super) fn chroma_census(config: &Config) -> Result<(), &'static str> {
     match config.backend {
         Some(Backend::Vendor) => vendor_census(ten_bit),
         Some(Backend::Open) => open_census(config, ten_bit),
+        Some(Backend::Software) => Err("the software encoder, which codes 4:2:0 only"),
         None => {
             // **The third interface codes no full chroma on any part measured
             // here**, so preferring it is a refusal and the preference is the
@@ -211,6 +213,7 @@ pub(super) fn chroma_census(config: &Config) -> Result<(), &'static str> {
             match followed(config).0 {
                 Backend::Vendor => vendor_census(ten_bit),
                 Backend::Open => open_census(config, ten_bit),
+                Backend::Software => Err("the software encoder, which codes 4:2:0 only"),
             }
         }
     }
@@ -629,6 +632,106 @@ fn run_open(
     )
 }
 
+/// The software encoder, fed by the display through the processor's
+/// conversion, or by the generated picture.
+fn run_software(
+    shared: &Arc<Shared>,
+    arrivals: &mpsc::Receiver<Join>,
+    config: Config,
+    roster: &mut Roster,
+) -> Exit {
+    // **What it cannot code is refused, not coded as something else**, so the
+    // stream takes the preference off and comes back.
+    if config.ten_bit || config.chroma_444 {
+        lowlat_common::log_warn!("stream: the software encoder codes eight-bit 4:2:0 only");
+        return Exit::Failed(status::ENCODER_CAPABILITIES);
+    }
+    // **The first codec only.** The second on the processor is several times
+    // the frame budget -- measured 42 ms a picture at 1080p on four cores,
+    // where the first codes in a fraction of it -- so it is refused like any
+    // preference a device cannot meet, and the stream drops it.
+    if config.codec == Codec::H265 {
+        lowlat_common::log_warn!("stream: the software encoder codes H.264 only");
+        return Exit::Failed(status::ENCODER_CAPABILITIES);
+    }
+    // **The size the display settled on**, as the other backends take it.
+    let (width, height, refresh_hz) = if config.display {
+        match await_display(config.output.as_deref()) {
+            Some(shape) => shape,
+            None => {
+                lowlat_common::log_warn!(
+                    "stream: nothing has been scanning out for {:.0}s",
+                    DISPLAY_WAIT.as_secs_f64()
+                );
+                return Exit::NoDisplay;
+            }
+        }
+    } else {
+        (config.width, config.height, 0)
+    };
+    // The encoder codes whole chroma blocks; an odd display repeats its edge.
+    let (width, height) = (width.next_multiple_of(2), height.next_multiple_of(2));
+    shared.publish_picture(width, height);
+    let config = Config {
+        width,
+        height,
+        fps: settle_pace(shared, shared.asked_fps(), refresh_hz),
+        ..config
+    };
+    let lavc = match lowlat_encode::software::Library::load(None) {
+        Ok(lavc) => lavc,
+        Err(refusal) => {
+            lowlat_common::log_error!("stream: the software encoder has no library, {refusal}");
+            return Exit::Failed(status::ENCODER_UNAVAILABLE);
+        }
+    };
+    let settings = lowlat_encode::software::Settings {
+        codec: match config.codec {
+            Codec::H264 => lowlat_encode::software::Codec::H264,
+            Codec::H265 => lowlat_encode::software::Codec::H265,
+        },
+        width: config.width,
+        height: config.height,
+        fps: config.fps,
+        bitrate_bps: start_bps(&config),
+        quality: config.quality,
+    };
+    let mut encoder = match lowlat_encode::software::Encoder::open(&lavc, &settings) {
+        Ok(encoder) => encoder,
+        Err(error) => {
+            lowlat_common::log_error!("stream: the software encoder would not open, {error}");
+            return Exit::Failed(status::ENCODER_CAPABILITIES);
+        }
+    };
+    let mut desktop = if config.display {
+        match crate::display::Display::open(
+            ENCODE_DEPTH,
+            colour_of(&config),
+            false,
+            config.output.as_deref(),
+            None,
+            crate::display::Register::System,
+        ) {
+            Ok(desktop) => Some(desktop),
+            Err(error) => {
+                lowlat_common::log_error!("stream: the display could not be opened, {error}");
+                return Exit::Failed(status::CAPTURE_UNAVAILABLE);
+            }
+        }
+    } else {
+        None
+    };
+    encode_loop(
+        shared,
+        arrivals,
+        config,
+        roster,
+        &mut encoder,
+        desktop.as_mut(),
+        None,
+    )
+}
+
 fn run_vendor(
     shared: &Arc<Shared>,
     arrivals: &mpsc::Receiver<Join>,
@@ -805,6 +908,22 @@ impl FromDevice for lowlat_encode::vaapi::Encoder<'_> {
             return false;
         };
         self.submit_registered(*surface, force_keyframe).is_ok()
+    }
+}
+
+/// **Its device is the processor**: the picture the conversion wrote in
+/// system memory, handed to it through the trait like a generated one.
+impl FromDevice for lowlat_encode::software::Encoder<'_> {
+    fn submit_from_device(
+        &mut self,
+        registration: &crate::display::Registration,
+        force_keyframe: bool,
+    ) -> bool {
+        let crate::display::Registration::System(picture) = registration else {
+            return false;
+        };
+        let frame = picture.frame(lowlat_common::clock::Time::now(), 0);
+        lowlat_encode::Encoder::submit(self, &frame, force_keyframe).is_ok()
     }
 }
 

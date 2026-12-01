@@ -25,6 +25,8 @@ pub(crate) use lowlat_drivers::ffi;
 pub mod h264;
 pub mod h265;
 pub mod nvenc;
+/// The processor's encoder, through the machine's own libavcodec.
+pub mod software;
 /// The generator's frames written into a texture of the encoder's device
 /// (Windows).
 #[cfg(windows)]
@@ -199,6 +201,17 @@ pub trait Encoder {
     /// nothing.
     fn set_fps(&mut self, _fps: u32) -> Result<Moved, Self::Error> {
         Ok(Moved::Rebuild)
+    }
+
+    /// Whether this backend codes on the processor, taking its time from
+    /// whatever else runs there.
+    ///
+    /// **A picture coded here is a picture an application did not draw**, so
+    /// the stream spends fewer of them on what is optional: refining a picture
+    /// while it is still changing. A device's encoder costs the processor
+    /// nothing either way.
+    fn codes_on_processor(&self) -> bool {
+        false
     }
 
     /// Sleep until the oldest picture in flight may be collected, or until
