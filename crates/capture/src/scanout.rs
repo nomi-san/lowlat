@@ -603,6 +603,18 @@ impl Card {
         self.framebuffer(fb)
     }
 
+    /// Which framebuffer one plane is scanning out, by identifier only.
+    ///
+    /// **For asking whether the display moved on during a read.** It is the
+    /// plane query alone, without the description and handles
+    /// [`Card::framebuffer_on`] fetches; `None` is a plane showing nothing.
+    pub fn framebuffer_id_on(&self, plane: plane::Handle) -> Result<Option<u32>, Error> {
+        let info = self
+            .get_plane(plane)
+            .map_err(|error| device_error(&error))?;
+        Ok(info.framebuffer().map(u32::from))
+    }
+
     /// Print what this device says about its controllers, for a probe.
     ///
     /// **What a controller reports is its own framebuffer, not the desktop.**

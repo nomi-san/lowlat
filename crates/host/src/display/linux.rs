@@ -100,6 +100,12 @@ fn split(id: &str) -> (Option<&std::ffi::OsStr>, &str) {
 /// cycles more widely than expected cannot grow this without limit.
 const IMPORTS: usize = 8;
 
+/// How many times a read on the processor follows the display to a newer
+/// buffer before keeping what it has. Two is enough when a read is shorter
+/// than a frame; the bound stops a read slower than the compositor from
+/// chasing it forever.
+const READS: usize = 3;
+
 /// Whether the session says an application has taken the pointer.
 ///
 /// **Process-wide, because the session is.** The helper speaks for the session
@@ -684,6 +690,11 @@ pub struct Display {
     /// this is the one the stream is converting anyway. Nothing before the
     /// first acquire, which skips the poke rather than inventing a source.
     last_key: Option<u64>,
+    /// The last acquire could not finish a read before the display moved on,
+    /// so its slot holds a half-drawn picture and is not presented.
+    torn: bool,
+    /// How many acquires were held for that reason, for the log.
+    torn_total: u64,
     /// The pointer plane, when the pipeline has one. **Found once**: a machine
     /// that draws its pointer in the picture rather than on a plane has none,
     /// and looking for it every frame would be a walk of the whole pipeline
@@ -865,6 +876,8 @@ impl Display {
             digest: None,
             flight_at: None,
             last_key: None,
+            torn: false,
+            torn_total: 0,
             resized: false,
             place: layout
                 .connector
@@ -1404,13 +1417,42 @@ impl Display {
     /// alongside whether the picture changed.
     pub fn acquire(&mut self) -> Result<Time, Error> {
         let began = Time::now();
-        let fb = self.card.framebuffer_on(self.plane)?;
+        let slot = self.next % self.pipeline.depth().max(1);
+        self.next = self.next.wrapping_add(1);
+        let mut fb = self.card.framebuffer_on(self.plane)?;
+        // **A read on the processor races the compositor.** It takes
+        // milliseconds, and a compositor that flips in the meantime starts
+        // drawing its next picture into the buffer being read, so the bottom
+        // of the picture arrives half drawn. The buffer just flipped to is not
+        // drawn into before the following flip, so reading it instead is safe.
+        // A read that never finishes inside one flip is not presented: the
+        // previous picture is held, which shows as a dropped frame rather
+        // than as stripes of the background across the picture.
+        let mut whole = false;
+        for attempt in 1..=READS {
+            self.submit_from(&fb, slot)?;
+            if !matches!(self.pipeline, Pipeline::System(_))
+                || self.card.framebuffer_id_on(self.plane)? == Some(fb.id)
+            {
+                whole = true;
+                break;
+            }
+            if attempt < READS {
+                fb = self.card.framebuffer_on(self.plane)?;
+            }
+        }
+        self.torn = !whole && self.pipeline.depth() > 1;
+        self.flight_at = Some(began);
+        Ok(began)
+    }
 
+    /// Import one framebuffer and submit its conversion into one slot.
+    fn submit_from(&mut self, fb: &scanout::Framebuffer, slot: usize) -> Result<(), Error> {
         // **Nothing about the buffer announces a format change**: the size, the
         // stride and the plane count are identical across one, and only the
         // meaning of the bytes moves. So it is compared rather than noticed,
         // and every import built for the old meaning is dropped.
-        let shape = Shape::of(&fb);
+        let shape = Shape::of(fb);
         if shape != self.shape {
             lowlat_common::log_info!(
                 "display: the picture changed, {}x{} {:?} -> {}x{} {:?}",
@@ -1431,18 +1473,10 @@ impl Display {
             self.shape = shape;
         }
 
-        let key = self.ensure_import(&fb)?;
-
-        // The slot is chosen and the cursor advanced before anything is
-        // borrowed out of the targets, because the registration handed back
-        // borrows them until the caller is done with it.
-        let slot = self.next % self.pipeline.depth().max(1);
-        self.next = self.next.wrapping_add(1);
-
+        let key = self.ensure_import(fb)?;
         self.pipeline.submit(key, slot)?;
-        self.flight_at = Some(began);
         self.last_key = Some(key);
-        Ok(began)
+        Ok(())
     }
 
     /// Collect the conversion [`Display::acquire`] submitted, waiting for it.
@@ -1457,6 +1491,19 @@ impl Display {
             return Ok(None);
         };
         let at = self.flight_at.take().unwrap_or_else(Time::now);
+        if core::mem::take(&mut self.torn) {
+            // The slot before this one still holds the last whole picture,
+            // and it is the one presented until a read completes.
+            self.next = self.next.wrapping_sub(1);
+            self.torn_total += 1;
+            if self.torn_total % 100 == 1 {
+                lowlat_common::log_info!(
+                    "display: {} reads overtaken by the compositor, the last picture held",
+                    self.torn_total
+                );
+            }
+            return Ok(None);
+        }
 
         // **What was drawn, not which buffer it was drawn into.** The exported
         // identity says only that the buffer was not swapped, and this
