@@ -3,6 +3,31 @@
 Newest first. One entry per phase; approach changes and gate revisions go in
 [impl-plan.md](impl-plan.md) instead.
 
+## 2026-12-03 - Foreign scanout acquired from GENERAL so compressed surfaces survive
+
+### Fixed
+- **A DCC-compressed scanout buffer imported into Vulkan no longer fast-clears to black**
+  ([07 §3.1](07-platforms.md)). Both the conversion's foreign acquire barrier and the diagnostic
+  read-back's named `VK_IMAGE_LAYOUT_UNDEFINED` as `oldLayout`, which permits a driver to discard
+  the image's contents and reinitialise its compression metadata; on RADV with a three-plane
+  DCC-compressed scanout surface, every imported frame was cleared to zero and encoded as a black
+  picture (~1.8 kbit/s) with no error reported. Foreign imports now acquire from
+  `VK_IMAGE_LAYOUT_GENERAL` and release ownership back to `(VK_QUEUE_FAMILY_FOREIGN_EXT,
+  VK_IMAGE_LAYOUT_GENERAL)` after each read, while uploaded test images transition to and remain
+  in `VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL`.
+- **`convert-probe`'s round-trip error unpacks blue-lowest scanout formats by their `Fourcc`.**
+  `mean_error` unpacked every thirty-two-bit format red-lowest, reporting 47.37 per channel over
+  saturated pixels on an `AR30` (`ARGB2101010`) desktop whose conversion was right.
+
+### Checked
+- **AMD Radeon 8060S Graphics (`amdgpu`, `RADV STRIX_HALO`, Mesa 26.3.1), KDE Plasma on Wayland,
+  Arch Linux (Linux 7.3.5)**: KWin scans out 2560x1600 `AR30` (`ARGB2101010`) under three-plane
+  DCC modifier `0x0200000018667b04`. Before the change, `import-probe` and `convert-probe` read
+  back all zeros and a stock Parsec client saw a solid black screen; after it, `convert-probe`
+  converts in 0.105 ms p50 (0.191 ms p99) over 200 runs with a round-trip mean absolute error of
+  0.87 per channel (6.30 over saturated pixels), and stock Parsec clients stream the desktop end
+  to end over VA-API HEVC.
+
 ## 2026-11-28 - A Windows peer's Alt Gr on a Linux host
 
 ### Fixed

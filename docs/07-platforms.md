@@ -174,6 +174,13 @@ design as written:
 - **It is multi-plane and compressed.** The primary framebuffer reports three buffers with
   differing pitches under a vendor compression modifier. Import must be modifier-aware and
   carry every plane; treating it as one linear buffer produces garbage.
+  *Amended 2026-12-03:* **and the foreign acquire barrier must name `GENERAL`, not
+  `UNDEFINED`.** Transitioning from `UNDEFINED` allows a driver to discard the image's contents
+  and reinitialise its compression metadata: on an AMD Radeon 8060S (`RADV STRIX_HALO`, Mesa
+  26.3.1) scanning out `ARGB2101010` (`AR30`) under three-plane DCC modifier
+  `0x0200000018667b04`, `UNDEFINED` fast-cleared the imported surface to black on every frame
+  with no error anywhere, while acquiring from `GENERAL` and releasing back to it keeps the
+  compressed picture intact.
 - **The cursor is a separate plane**, linear and 8-bit, exactly as [05 §8.1](05-host.md)
   assumes.
 
