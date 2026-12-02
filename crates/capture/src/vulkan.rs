@@ -1031,16 +1031,29 @@ impl Device {
         unsafe { self.device.begin_command_buffer(commands, &begin) }.map_err(driver)?;
 
         // **The image was last written by the display, which is not this
-        // interface at all.** Naming that as the previous owner is what makes
-        // the contents legible; claiming it was ours lets a driver assume a
-        // layout it never had.
+        // interface at all.** Naming that as the previous owner and `GENERAL`
+        // as its layout is what keeps its contents: `UNDEFINED` permits a
+        // driver to discard them and reinitialise compression metadata, which
+        // on RADV fast-clears a DCC-compressed scanout buffer to black.
         let acquire = vk::ImageMemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::empty())
             .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
-            .old_layout(vk::ImageLayout::UNDEFINED)
+            .old_layout(if imported.foreign {
+                vk::ImageLayout::GENERAL
+            } else {
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            })
             .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
-            .src_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
-            .dst_queue_family_index(self.queue_family)
+            .src_queue_family_index(if imported.foreign {
+                vk::QUEUE_FAMILY_FOREIGN_EXT
+            } else {
+                vk::QUEUE_FAMILY_IGNORED
+            })
+            .dst_queue_family_index(if imported.foreign {
+                self.queue_family
+            } else {
+                vk::QUEUE_FAMILY_IGNORED
+            })
             .image(imported.image)
             .subresource_range(vk::ImageSubresourceRange {
                 aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -1075,6 +1088,33 @@ impl Device {
                 height: imported.height,
                 depth: 1,
             });
+        let release = vk::ImageMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_READ)
+            .dst_access_mask(vk::AccessFlags::empty())
+            .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+            .new_layout(if imported.foreign {
+                vk::ImageLayout::GENERAL
+            } else {
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            })
+            .src_queue_family_index(if imported.foreign {
+                self.queue_family
+            } else {
+                vk::QUEUE_FAMILY_IGNORED
+            })
+            .dst_queue_family_index(if imported.foreign {
+                vk::QUEUE_FAMILY_FOREIGN_EXT
+            } else {
+                vk::QUEUE_FAMILY_IGNORED
+            })
+            .image(imported.image)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            });
         // SAFETY: as above; the buffer is large enough for the whole image.
         unsafe {
             self.device.cmd_copy_image_to_buffer(
@@ -1083,6 +1123,15 @@ impl Device {
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                 buffer,
                 &[region],
+            );
+            self.device.cmd_pipeline_barrier(
+                commands,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[release],
             );
             self.device.end_command_buffer(commands).map_err(driver)?;
         }
@@ -1327,6 +1376,24 @@ impl Device {
                     image,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                     &[region],
+                );
+                let to_read = vk::ImageMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::empty())
+                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(image)
+                    .subresource_range(whole);
+                self.device.cmd_pipeline_barrier(
+                    commands,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[to_read],
                 );
                 self.device.end_command_buffer(commands).map_err(driver)?;
             }

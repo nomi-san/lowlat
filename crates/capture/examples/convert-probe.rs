@@ -313,8 +313,14 @@ fn main() {
     let height = target.height as usize;
     let rgb = to_rgb(&luma, &chroma, width, height);
 
-    let (error, saturated, counted) =
-        mean_error(&source, &rgb, fb.width as usize, fb.height as usize, width);
+    let (error, saturated, counted) = mean_error(
+        &source,
+        &rgb,
+        fb.width as usize,
+        fb.height as usize,
+        width,
+        fb.format,
+    );
     println!("mean absolute error {error:.2} per channel out of 255");
     // **The overall figure cannot see the colour matrix.** A grey pixel has
     // equal channels, so every luma matrix returns the same luma and no chroma
@@ -412,7 +418,10 @@ fn mean_error(
     width: usize,
     height: usize,
     stride: usize,
+    format: lowlat_capture::scanout::Fourcc,
 ) -> (f64, f64, u64) {
+    use lowlat_capture::scanout::Fourcc;
+
     let mut total = 0u64;
     let mut counted = 0u64;
     let mut vivid_total = 0u64;
@@ -429,23 +438,31 @@ fn mean_error(
             let Some(pixel) = source.get(at..at + bytes) else {
                 continue;
             };
-            let (sr, sg, sb) = if wide {
+            let (sr, sg, sb) = match format {
                 // The high byte of each channel, which is what the conversion
                 // kept at eight bits.
-                (pixel[1], pixel[3], pixel[5])
-            } else {
-                let word = u32::from_le_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]);
-                // Ten-bit packed and eight-bit byte order both reduce to the
-                // same eight bits a channel, which is what the conversion kept.
-                if width * height * 4 == source.len() && word > 0 {
+                Fourcc::ABGR16161616 | Fourcc::XBGR16161616 => (pixel[1], pixel[3], pixel[5]),
+                // Ten bits a channel in one little-endian word, red lowest.
+                Fourcc::ABGR2101010 | Fourcc::XBGR2101010 => {
+                    let word = u32::from_le_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]);
                     (
-                        ((word & 0x3ff) >> 2) as u8,
-                        ((word >> 10 & 0x3ff) >> 2) as u8,
-                        ((word >> 20 & 0x3ff) >> 2) as u8,
+                        u8::try_from((word & 0x3ff) >> 2).unwrap_or(0),
+                        u8::try_from((word >> 10 & 0x3ff) >> 2).unwrap_or(0),
+                        u8::try_from((word >> 20 & 0x3ff) >> 2).unwrap_or(0),
                     )
-                } else {
-                    (pixel[0], pixel[1], pixel[2])
                 }
+                // The same word, blue lowest.
+                Fourcc::ARGB2101010 | Fourcc::XRGB2101010 => {
+                    let word = u32::from_le_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]);
+                    (
+                        u8::try_from((word >> 20 & 0x3ff) >> 2).unwrap_or(0),
+                        u8::try_from((word >> 10 & 0x3ff) >> 2).unwrap_or(0),
+                        u8::try_from((word & 0x3ff) >> 2).unwrap_or(0),
+                    )
+                }
+                // Bytes in memory are blue, green, red, alpha.
+                Fourcc::ARGB8888 | Fourcc::XRGB8888 => (pixel[2], pixel[1], pixel[0]),
+                _ => (pixel[0], pixel[1], pixel[2]),
             };
             let out = (y * stride + x) * 3;
             let Some(trio) = rgb.get(out..out + 3) else {

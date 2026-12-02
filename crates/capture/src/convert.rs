@@ -2087,12 +2087,18 @@ impl Converter {
             base_array_layer: 0,
             layer_count: 1,
         };
-        // The capture was last written by the display, which is not this
-        // interface. Naming that as the previous owner is what makes its
-        // contents legible.
+        // **The capture was last written by the display, which is not this
+        // interface.** Naming that as the previous owner and `GENERAL` as its
+        // layout is what keeps its contents: `UNDEFINED` permits a driver to
+        // discard them and reinitialise compression metadata, which on RADV
+        // fast-clears a DCC-compressed scanout buffer to black.
         let acquire = vk::ImageMemoryBarrier::default()
             .dst_access_mask(vk::AccessFlags::SHADER_READ)
-            .old_layout(vk::ImageLayout::UNDEFINED)
+            .old_layout(if source.foreign {
+                vk::ImageLayout::GENERAL
+            } else {
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            })
             .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
             .src_queue_family_index(if source.foreign {
                 vk::QUEUE_FAMILY_FOREIGN_EXT
@@ -2230,26 +2236,38 @@ impl Converter {
             vk_device.cmd_dispatch(commands, groups_x, groups_y, 1);
         }
 
-        // **The picture is handed over in the layout its reader expects.**
-        // An owned target stays writable and nothing is recorded; a lent
-        // picture names its encoder's layout, and the transition rides in the
-        // writer's own recording so the reader never touches a picture it
-        // does not own.
-        if target.final_layout != vk::ImageLayout::GENERAL {
-            let mut handover_images = [
-                Some(target.luma_image),
-                Some(target.chroma_image),
-                Some(target.cr_image),
-            ];
-            for slot in 1..handover_images.len() {
-                if handover_images[..slot].contains(&handover_images[slot]) {
-                    handover_images[slot] = None;
-                }
+        // **The picture is handed over in the layout its reader expects, and a
+        // foreign source goes back to the display.** An imported framebuffer is
+        // reused across frames from a cache, so releasing ownership returns it
+        // to the state the next acquire names; an owned target stays writable
+        // unless lent to an encoder.
+        if source.foreign || target.final_layout != vk::ImageLayout::GENERAL {
+            let mut handover: Vec<vk::ImageMemoryBarrier<'_>> = Vec::with_capacity(4);
+            if source.foreign {
+                handover.push(
+                    vk::ImageMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::SHADER_READ)
+                        .dst_access_mask(vk::AccessFlags::empty())
+                        .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                        .new_layout(vk::ImageLayout::GENERAL)
+                        .src_queue_family_index(device.queue_family)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
+                        .image(source.image)
+                        .subresource_range(whole),
+                );
             }
-            let handover: Vec<vk::ImageMemoryBarrier<'_>> = handover_images
-                .into_iter()
-                .flatten()
-                .map(|image| {
+            if target.final_layout != vk::ImageLayout::GENERAL {
+                let mut handover_images = [
+                    Some(target.luma_image),
+                    Some(target.chroma_image),
+                    Some(target.cr_image),
+                ];
+                for slot in 1..handover_images.len() {
+                    if handover_images[..slot].contains(&handover_images[slot]) {
+                        handover_images[slot] = None;
+                    }
+                }
+                handover.extend(handover_images.into_iter().flatten().map(|image| {
                     vk::ImageMemoryBarrier::default()
                         .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                         .old_layout(vk::ImageLayout::GENERAL)
@@ -2258,8 +2276,8 @@ impl Converter {
                         .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                         .image(image)
                         .subresource_range(whole)
-                })
-                .collect();
+                }));
+            }
             // SAFETY: recording; the barriers outlive the call.
             unsafe {
                 vk_device.cmd_pipeline_barrier(
