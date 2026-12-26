@@ -586,6 +586,11 @@ the receiving side.
 This is a deployment requirement, not something the code can fix: the host needs an inbound
 rule for its media port. It is documented in [07-platforms.md](07-platforms.md) and surfaced
 in the daemon's startup diagnostics, which check for it and warn rather than failing silently.
+*Amended 2026-12-26:* **on a campus or enterprise LAN numbered out of `100.64.0.0/10` while
+Tailscale is running**, `tailscaled`'s `ts-input` firewall chain drops every inbound
+`100.64.0.0/10` packet arriving on an interface other than `tailscale0` as anti-spoofing, so
+peers on the same wireless LAN are dropped before reaching the socket unless the host's
+firewall returns from `ts-input` for packets addressed to the LAN interface's own IP.
 
 ## §11 Verification status
 
@@ -594,7 +599,14 @@ versus carried from earlier work and pending re-verification.
 
 **Confirmed, and load bearing for what we offer:** a peer gathers v4 host candidates only
 from private address space -- `10/8`, `172.16/12`, `192.168/16`, and shared address space
-behind a setting; a public v4 address is never offered as a host candidate.
+behind a setting; a public v4 address is never offered as a host candidate. *Amended
+2026-12-26:* when the machine's own default IPv4 route resolves to a `100.64.0.0/10` source
+(a campus or enterprise wireless LAN rather than an overlay tunnel), that primary address is
+offered first even without `--shared-address-space`, while overlay interfaces in
+`100.64.0.0/10` remain opt-in; and the POSIX `getifaddrs` walk now requires `IFF_UP |
+IFF_RUNNING` (matching Windows' `IfOperStatusUp`) so carrier-down container bridges
+(`docker0`, `br-*`) and inactive interfaces do not consume candidate slots or draw
+`EHOSTUNREACH` checks.
 
 *(Corrected 2026-08-29, against a three-client host capture.)* Two claims this paragraph
 used to make did not survive that capture. A peer **does** offer a globally routable IPv6
