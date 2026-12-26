@@ -837,7 +837,18 @@ impl Display {
             // was allocated, just not with what is reading it.
             let slot = match (chroma_444, register) {
                 (false, _) => {
-                    let frame = device.allocate_planar(shape.width, shape.height, colour)?;
+                    // **The open encoder's surface is the coded size**, as for
+                    // the packed layout below. Intel's driver looks for the
+                    // colour plane after the last coded row, so at 1080 rows a
+                    // plane placed after the visible ones is read eight rows
+                    // in, and the colour lands sixteen pixels high.
+                    let (wide, tall) = match register {
+                        Register::Open(_) => {
+                            lowlat_encode::h265::coded_size(shape.width, shape.height)
+                        }
+                        _ => (shape.width, shape.height),
+                    };
+                    let frame = device.allocate_planar(wide, tall, colour)?;
                     let registration = match register {
                         // Each encoder is handed the descriptor kind it has a
                         // name for; the allocation is built able to produce
