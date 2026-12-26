@@ -43,6 +43,12 @@ const SHARED_V4: (u32, u32) = (0x6440_0000, 10); // 100.64.0.0/10
 /// costs the peer part of that bounded budget.
 pub const MAX_HOST_ADDRESSES: usize = 8;
 
+/// Destination used to ask the routing table which IPv4 source it would pick.
+///
+/// A connected datagram socket sends nothing, so this is a question rather than
+/// traffic and any routable address serves.
+const V4_ROUTE_QUESTION: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 80);
+
 /// Destination used to ask the routing table which IPv6 source it would pick.
 ///
 /// A connected datagram socket sends nothing, so this is a question rather than
@@ -69,11 +75,27 @@ fn wanted(addr: Ipv4Addr, shared: bool) -> bool {
     shared && in_network(addr, SHARED_V4.0, SHARED_V4.1)
 }
 
-/// Every private IPv4 address on an interface that is up.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-fn enumerated_v4(shared: bool) -> Vec<IpAddr> {
+/// Merge the default route's source with the enumerated interface addresses.
+///
+/// **The default route's source comes first and is offered even in shared
+/// address space.** Campus and enterprise wireless networks numbered out of
+/// `100.64.0.0/10` are this machine's local segment rather than an overlay:
+/// withholding that source leaves the active LAN with no host candidate at all,
+/// while overlay interfaces in the same range (such as `tailscale0`) are not
+/// the default route and remain gated behind `shared`. A public source is
+/// still excluded, because a reflexive probe discovers it.
+fn collect_v4(
+    primary: Option<Ipv4Addr>,
+    interfaces: impl IntoIterator<Item = Ipv4Addr>,
+    shared: bool,
+) -> Vec<IpAddr> {
     let mut found: Vec<IpAddr> = Vec::new();
-    for addr in crate::sys::interface_v4() {
+    if let Some(primary) = primary
+        && wanted(primary, true)
+    {
+        found.push(IpAddr::V4(primary));
+    }
+    for addr in interfaces {
         if !wanted(addr, shared) {
             continue;
         }
@@ -84,6 +106,17 @@ fn enumerated_v4(shared: bool) -> Vec<IpAddr> {
         }
     }
     found
+}
+
+/// Every private IPv4 address on an interface that is up and running, plus a
+/// shared-space primary route when the active LAN uses `100.64.0.0/10`.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn enumerated_v4(shared: bool) -> Vec<IpAddr> {
+    collect_v4(
+        local_toward(V4_ROUTE_QUESTION),
+        crate::sys::interface_v4(),
+        shared,
+    )
 }
 
 /// Whether a probed IPv6 source is one to offer as a host candidate.
@@ -247,6 +280,33 @@ mod tests {
             assert!(wanted(addr, false));
             assert!(wanted(addr, true));
         }
+    }
+
+    /// **A primary LAN in shared space is offered without opening overlays.**
+    ///
+    /// A campus or enterprise network in `100.64.0.0/10` is the default route,
+    /// while an overlay interface in the same range is not; the first must be
+    /// offered by default so peers on the same LAN have a candidate, while the
+    /// overlay waits for `shared` and a public route is never offered here.
+    #[test]
+    fn a_default_route_in_shared_space_is_offered_without_opening_overlays() {
+        let lan: Ipv4Addr = "100.69.96.121".parse().unwrap();
+        let overlay: Ipv4Addr = "100.76.28.23".parse().unwrap();
+        let tunnel: Ipv4Addr = "172.16.0.2".parse().unwrap();
+        let public: Ipv4Addr = "203.0.113.5".parse().unwrap();
+
+        assert_eq!(
+            collect_v4(Some(lan), [lan, overlay, tunnel], false),
+            vec![IpAddr::V4(lan), IpAddr::V4(tunnel)],
+        );
+        assert_eq!(
+            collect_v4(Some(lan), [lan, overlay, tunnel], true),
+            vec![IpAddr::V4(lan), IpAddr::V4(overlay), IpAddr::V4(tunnel)],
+        );
+        assert_eq!(
+            collect_v4(Some(public), [public, overlay], false),
+            Vec::<IpAddr>::new(),
+        );
     }
 
     /// Only a source the world can route back to is offered. The probe asks
