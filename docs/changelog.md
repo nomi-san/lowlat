@@ -3,6 +3,25 @@
 Newest first. One entry per phase; approach changes and gate revisions go in
 [impl-plan.md](impl-plan.md) instead.
 
+## 2026-12-26 - The colour in its place at 1080 rows on Intel
+
+### Fixed
+- **The open encoder's 4:2:0 target is allocated at the coded size**, as the packed full-chroma
+  one already was. It was allocated at the visible size, so at 1080 rows the colour plane began
+  after row 1080, where Intel's media driver looks for it after row 1088: the colour came out
+  sixteen pixels high in both codecs, with a purple or green line along the bottom.
+
+### Checked
+- **An Iris Xe (Tiger Lake), media driver 26.3.5, Mesa 26.3.3, at 1920x1080**, through the
+  import test with its device check widened and H.264 added to it: 12 pictures, decoded and
+  compared with what was fed. Mean squared error of the colour in the last picture: H.264 1636.1
+  before and 0.1 after, HEVC 1961.4 before and 0.0 after.
+- A stock client on Linux against niri on Wayland, HEVC: the colour in place and no line.
+
+### Not run
+- An AMD GPU, which takes the same path; ten-bit; and the OpenGL conversion, which still rounds
+  its target to two rows.
+
 ## 2026-11-28 - A Windows peer's Alt Gr on a Linux host
 
 ### Fixed
