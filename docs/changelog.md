@@ -3,6 +3,32 @@
 Newest first. One entry per phase; approach changes and gate revisions go in
 [impl-plan.md](impl-plan.md) instead.
 
+## 2026-12-26 - Running-only POSIX host candidates and shared-space primary LANs
+
+### Fixed
+- **Carrier-down POSIX interfaces are no longer offered as IPv4 host candidates**
+  ([03 §11](03-connectivity.md)). `getifaddrs` checked `IFF_UP` alone, while Windows checked
+  `IfOperStatusUp`: idle container bridges (`docker0`, `br-*`), down `pan0` interfaces and
+  unplugged Ethernet ports stay administratively `IFF_UP` without `IFF_RUNNING`, spending half
+  of the eight host-candidate slots on dead segments and logging `No route to host (os error
+  113)` during punches. Requiring `IFF_UP | IFF_RUNNING` keeps active broadcast links and
+  point-to-point tunnels (`tailscale0`, WireGuard) and drops carrier-down interfaces.
+- **A primary LAN in `100.64.0.0/10` is offered by default without advertising overlays**
+  ([03 §10](03-connectivity.md), [03 §11](03-connectivity.md)). Campus and enterprise wireless
+  networks numbered out of `100.64.0.0/10` were withheld unless `--shared-address-space` was
+  passed, leaving the active LAN interface (`wlan0`) with zero host candidates. When the
+  routing table's default IPv4 source (`local_toward`) sits in private or shared space, it is
+  placed first even with `shared` off, while non-default `100.64.0.0/10` overlay interfaces
+  remain gated behind `--shared-address-space`.
+
+### Checked
+- **Arch Linux (Linux 7.3.5) on a `100.69.96.0/23` wireless LAN alongside `tailscale0`,
+  `warp`, `pan0`, `docker0` and two idle Docker bridges**: before the change, `lowlatd`
+  advertised the four `NO-CARRIER` bridges (`10.0.111.1`, `192.168.161.1`, `192.168.160.1`,
+  `192.168.128.1`) and omitted `wlan0` (`100.69.96.121`), failing LAN punches with
+  `ProbeTimeout`; after it, the four carrier-down bridges are excluded, `100.69.96.121` is
+  offered first by default, and `--shared-address-space` adds `tailscale0` (`100.76.28.23`).
+
 ## 2026-11-28 - A Windows peer's Alt Gr on a Linux host
 
 ### Fixed
