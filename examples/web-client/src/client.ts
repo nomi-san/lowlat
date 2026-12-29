@@ -46,7 +46,7 @@ export class Client {
   onEnd: (reason: string) => void = () => {}
 
   constructor(canvas: HTMLCanvasElement, private readonly options: Options) {
-    this.video = new Video(canvas, options.hevc)
+    this.video = new Video(canvas)
     this.video.onNeedKeyframe = () => this.send(control.encoderConfig(this.flags(), true))
 
     this.transport = new Transport(options.iceServers, options.relayOnly)

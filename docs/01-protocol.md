@@ -1311,8 +1311,10 @@ stream 0 is exactly the bytes of §11, header first. A message on stream 1 is th
 alone -- the ten-byte video header of §11.3 is not sent -- and a message on stream 2 is the
 codec payload alone, without the fifteen-byte audio header of §11.4. So a browser learns
 nothing per frame: no dimensions, no rotation, no keyframe flag, no encoder generation, no
-sample rate. It reads the codec from its own declaration, the size from the decoded picture,
-and whether a unit is a keyframe from the unit types in the bitstream. Anything a host
+sample rate. It reads the size from the decoded picture, and the codec and whether a unit is a
+keyframe from the bitstream. (*Corrected 2026-12-29: this had the codec come from the page's own
+declaration, but a declaration is a preference (§11.5): a page that asked for HEVC and was sent
+H.264 showed nothing.*) Anything a host
 signals through a media header is invisible on this stack, which is why the encoder
 generation and the pointer travel on the control channel and why the H.264 sequence set must
 state everything a decoder needs ([05 §4](05-host.md)).
@@ -1354,8 +1356,8 @@ The stack is symmetric enough that the requirements on a browser page are short:
    the host's reflexive candidates can follow its own marker.
 3. Send opcode 11 on channel 0 as soon as the channel opens, with the eight keys of §11.5 and
    the flags reduced to what it can decode.
-4. Feed each message on stream 1 to its decoder as one access unit, marking keyframes from
-   the bitstream; ask for a fresh reference chain with opcode 13 (same flags, third argument
+4. Feed each message on stream 1 to its decoder as one access unit, taking the codec and the
+   keyframes from the bitstream; ask for a fresh reference chain with opcode 13 (same flags, third argument
    set) rather than replaying a picture it saw earlier. An H.264 sequence set with picture
    order counts of type 2 and no bitstream restriction is best given one stating no
    reordering before it is decoded: a browser's decoder otherwise holds pictures to the

@@ -25,6 +25,10 @@ configuration once the first picture has arrived; the host applies them to the
 running stream and logs `changed the stream`. HEVC is offered where this
 browser can decode it and the host codes it for the room.
 
+The page plays the codec that arrives, whichever was asked for, and names it on
+the status line: H.264, HEVC or VP9. Nothing asks for VP9 yet: the protocol has
+no flag for it, and no host here codes it.
+
 ### Through a relay
 
 The page takes its ICE servers from `ice-servers.json` beside `index.html`
@@ -53,7 +57,7 @@ the control channel within 7 to 20 s while the picture still arrived, and
 | `src/transport.ts` | the peer connection, three pre-agreed channels, the synthesized answer |
 | `src/control.ts` | the 13-byte control header and the messages this page sends |
 | `src/client.ts` | one session: the connect flow, liveness, the control channel |
-| `src/video.ts` | keyframe detection off the bitstream, the decoder, the quad |
+| `src/video.ts` | the codec and the keyframes off the bitstream, the decoder, the quad |
 | `src/reorder.ts` | an H.264 sequence set given the reorder depth it leaves unsaid |
 | `src/main.ts` | the form, the ICE servers and the status line |
 
@@ -81,8 +85,8 @@ in case the reflexive server never answers. Without it the host sends its
 full-length checks only to directly routable addresses.
 
 **A browser gets the bitstream and nothing else on the video channel.** No
-dimensions, no keyframe flag, no codec: the page reads the unit types off the
-bitstream to mark keyframes, and takes the size from the decoded picture. When
+dimensions, no keyframe flag, no codec: the page reads the codec and the
+keyframes off the bitstream, and takes the size from the decoded picture. When
 the decoder needs a fresh reference chain, opcode 13 with the same flags and
 the reinitialization argument set asks the host for a keyframe.
 
@@ -95,6 +99,11 @@ order) and it carries no bitstream restriction, the page adds one saying so
 before decoding, and the same stream decodes in 0.3 ms. `lowlatd` states the
 depth itself, so its sets pass untouched, as does any set of another type,
 which may reorder.
+
+**Firefox decodes VP9 at eight bits only here.** It refuses the ten-bit profile
+when asked to optimize for latency, and without that it holds three pictures
+back at either depth, 50 ms at 60 frames a second. Chrome takes both depths in
+0.4 ms.
 
 **Firefox does not connect to a stock host on Windows**, directly or through a
 relay. That host, the client of the handshake, sends its second flight in

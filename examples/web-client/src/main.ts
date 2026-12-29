@@ -1,5 +1,5 @@
 import { Client } from './client'
-import { Video } from './video'
+import { HEVC, Video } from './video'
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T
 
@@ -18,7 +18,7 @@ let phase = 'idle'
 
 // Both codecs are offered; the second only where this browser decodes it.
 hevc.disabled = true
-VideoDecoder.isConfigSupported(Video.config(true))
+VideoDecoder.isConfigSupported(Video.config(HEVC))
   .then((r) => { hevc.disabled = !r.supported })
   .catch(() => {})
 
@@ -107,7 +107,7 @@ function render(): void {
   void client.path().then(({ rttMs, via }) => {
     if (client !== c) return
     status.textContent =
-      `${phase} | ${v.width}x${v.height} ${fps} fps ${kbit.toFixed(0)} kbit/s` +
+      `${phase} | ${v.codec} ${v.width}x${v.height} ${fps} fps ${kbit.toFixed(0)} kbit/s` +
       ` | rtt ${rttMs === undefined ? '?' : rttMs.toFixed(1)} ms via ${via ?? '?'}` +
       ` | encode ${c.stats.encodeMs.toFixed(1)} ms` +
       ` decode ${v.decodeMs.toFixed(1)} ms | frames ${v.frames} keyframes ${v.keyframes}` +

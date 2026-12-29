@@ -3,6 +3,31 @@
 Newest first. One entry per phase; approach changes and gate revisions go in
 [impl-plan.md](impl-plan.md) instead.
 
+## 2026-12-29 - The browser page plays the codec that arrives, VP9 included
+
+### Changed
+- **`examples/web-client` takes the codec off the keyframe** ([01 §14.3](01-protocol.md)): a VP9
+  frame names itself, an H.264 or HEVC one through its sequence or video set. The page went by
+  its own HEVC box, so a host that could not code HEVC for the room and sent H.264 left it black,
+  asking for a keyframe every second. The status line names the codec that plays.
+- **VP9 decodes in the page**, at eight bits in Chrome and Firefox and at ten in Chrome. Nothing
+  asks for it yet: no flag of [01 §11.5](01-protocol.md) stands for it, no host here codes it,
+  and the codec scope of [00 §D7](00-overview.md) is as it was.
+- A decoder that fails is rebuilt by the next keyframe, no longer at once: a codec the browser
+  refuses would have been built over and over, 270,000 times in 2.5 s in a test.
+
+### Checked
+- **The whole page, form to picture, in Chrome 159 and Firefox 162**, headless on Windows, against
+  a stand-in host in the page itself: signaling, the browser pipe, the control messages and
+  recorded streams of 1280x720 at 60 frames a second. VP9, H.264 with the HEVC box ticked, and a
+  host going from H.264 to VP9 all played, every picture, the last one matching its source; HEVC
+  in Chrome, as Firefox does not decode it here. The page before showed nothing in the first two.
+- **Its decoding alone**, both VP9 depths, a join in the middle of a stream, a broken unit and
+  four codecs in a row. A VP9 picture took 0.4 ms in Chrome and 2 ms in Firefox at the median.
+
+### Not run
+- A session with a host of ours: the stand-in played recordings, and none of ours sends VP9.
+
 ## 2026-11-28 - A Windows peer's Alt Gr on a Linux host
 
 ### Fixed

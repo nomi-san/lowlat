@@ -21,7 +21,12 @@ uniform sampler2D picture;
 out vec4 color;
 void main() { color = texture(picture, uv); }`
 
+// What a decoder is built with for the two codecs that keep their profile in the parameter sets.
+const H264 = 'avc1.42001E'
+export const HEVC = 'hvc1.1.6.L120.00'
+
 export interface VideoStats {
+  codec: string
   frames: number
   bytes: number
   largestUnit: number
@@ -36,14 +41,13 @@ export class Video {
   private decoder?: VideoDecoder
   private pending?: VideoFrame
   private scheduled = false
-  private awaitingKey = true
   private lastKeyRequest = 0
-  readonly stats: VideoStats = { frames: 0, bytes: 0, largestUnit: 0, decodeMs: 0, width: 0, height: 0, keyframes: 0 }
+  readonly stats: VideoStats = { codec: '', frames: 0, bytes: 0, largestUnit: 0, decodeMs: 0, width: 0, height: 0, keyframes: 0 }
 
   // Called when the decoder needs a fresh reference chain.
   onNeedKeyframe: () => void = () => {}
 
-  constructor(private readonly canvas: HTMLCanvasElement, private readonly hevc: boolean) {
+  constructor(private readonly canvas: HTMLCanvasElement) {
     const gl = canvas.getContext('webgl2', { depth: false, antialias: false, alpha: false })
     if (!gl) throw new Error('WebGL2 is unavailable')
     this.gl = gl
@@ -69,30 +73,30 @@ export class Video {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false)
-    this.configure()
   }
 
-  static config(hevc: boolean): VideoDecoderConfig {
-    return { codec: hevc ? 'hvc1.1.6.L120.00' : 'avc1.42001E', optimizeForLatency: true }
+  static config(codec: string): VideoDecoderConfig {
+    return { codec, optimizeForLatency: true }
   }
 
   push(unit: ArrayBuffer): void {
     const bytes = new Uint8Array(unit)
-    const key = isKeyframe(bytes, this.hevc)
+    const { codec, key } = inspect(bytes, this.stats.codec)
     this.stats.bytes += unit.byteLength
     if (unit.byteLength > this.stats.largestUnit) this.stats.largestUnit = unit.byteLength
     if (key) this.stats.keyframes++
-    // A decoder that has just been built takes nothing until a keyframe.
-    if (this.awaitingKey && !key) {
+    // A keyframe builds the decoder, the first one and any of another codec: a host sends the
+    // codec it has, whichever was asked for. Nothing before it decodes.
+    if (key && (!this.decoder || codec !== this.stats.codec)) this.configure(codec)
+    if (!this.decoder) {
       this.requestKeyframe()
       return
     }
-    this.awaitingKey = false
     try {
-      this.decoder!.decode(new EncodedVideoChunk({
+      this.decoder.decode(new EncodedVideoChunk({
         type: key ? 'key' : 'delta',
         timestamp: Math.round(performance.now() * 1000),
-        data: this.hevc ? bytes : stateReorderDepth(bytes),
+        data: codec === H264 ? stateReorderDepth(bytes) : bytes,
       }))
     } catch (err) {
       console.warn('[video] decode refused:', err)
@@ -101,13 +105,14 @@ export class Video {
   }
 
   close(): void {
-    this.decoder?.close()
-    this.decoder = undefined
+    this.drop()
     this.pending?.close()
     this.pending = undefined
   }
 
-  private configure(): void {
+  private configure(codec: string): void {
+    this.drop()
+    this.stats.codec = codec
     this.decoder = new VideoDecoder({
       output: (frame) => this.output(frame),
       error: (err) => {
@@ -115,13 +120,17 @@ export class Video {
         this.recover()
       },
     })
-    this.decoder.configure(Video.config(this.hevc))
-    this.awaitingKey = true
+    this.decoder.configure(Video.config(codec))
   }
 
-  private recover(): void {
+  private drop(): void {
     if (this.decoder && this.decoder.state !== 'closed') this.decoder.close()
-    this.configure()
+    this.decoder = undefined
+  }
+
+  // The next keyframe builds a new decoder.
+  private recover(): void {
+    this.drop()
     this.requestKeyframe()
   }
 
@@ -163,10 +172,23 @@ export class Video {
   }
 }
 
-// Whether an access unit carries an intra picture: an IDR unit for H.264, any
-// of the random-access types for HEVC. Start codes are three or four bytes.
-function isKeyframe(unit: Uint8Array, hevc: boolean): boolean {
+// A unit's codec, the running one where it does not say, and whether it carries an intra picture.
+// A VP9 frame begins with the bits 10 and its keyframe names profile and depth. The other two
+// begin with a start code of three or four bytes: a sequence set (type 7) is H.264's, a video set
+// (0x40) HEVC's, and the intra picture is an IDR unit in the one and any of the random-access
+// types in the other.
+function inspect(unit: Uint8Array, running: string): { codec: string; key: boolean } {
   const n = unit.length
+  const first = unit[0] ?? 0
+  if (first >> 6 === 2) {
+    // After the 10: the profile, low bit first, a frame shown again, not a keyframe; then the sync code.
+    const key = (first & 0x0c) === 0 && unit[1] === 0x49 && unit[2] === 0x83 && unit[3] === 0x42
+    if (!key) return { codec: running, key }
+    const profile = ((first >> 5) & 1) | ((first >> 3) & 2)
+    const depth = profile < 2 ? '08' : unit[4]! & 0x80 ? '12' : '10'
+    return { codec: `vp09.0${profile}.51.${depth}`, key }
+  }
+  let codec = running
   for (let i = 0; i + 3 < n; i++) {
     if (unit[i] !== 0 || unit[i + 1] !== 0) continue
     let at: number
@@ -175,13 +197,11 @@ function isKeyframe(unit: Uint8Array, hevc: boolean): boolean {
     else continue
     if (at >= n) break
     const header = unit[at]!
-    if (hevc) {
-      const type = (header >> 1) & 0x3f
-      if (type >= 16 && type <= 21) return true
-    } else if ((header & 0x1f) === 5) {
-      return true
-    }
+    if ((header & 0x1f) === 7) codec = H264
+    else if (header === 0x40) codec = HEVC
+    const type = (header >> 1) & 0x3f
+    if (codec === HEVC ? type >= 16 && type <= 21 : codec === H264 && (header & 0x1f) === 5) return { codec, key: true }
     i = at
   }
-  return false
+  return { codec, key: false }
 }
